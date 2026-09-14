@@ -4,6 +4,8 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Perl](https://img.shields.io/badge/Perl-5.36%2B-39457E.svg)](https://www.perl.org/)
 
+Developed with substantial help from large language models (LLMs). Apparently, that makes me a “lamer”. To be clear, I don’t consider anyone a “lamer” for building their projects the same way I do.
+
 IRC GitWatch is a single-process Perl daemon that turns GitHub activity into reliable IRC notifications and a live operational dashboard. It combines signed webhooks with polling reconciliation, watches GitHub Actions, preserves a per-target delivery queue, and exposes traffic and public-account analytics without pretending GitHub's aggregate “unique” figures are raw IP counts.
 
 The project began as the production bot behind `teuk/mediabot_v3`. Release 0.32 lets one daemon watch several repositories while keeping every repository's Events, Actions/CI and Traffic state independent and preserving the battle-tested shared IRC delivery queue. Release 0.33 adds a dashboard repository selector and shareable deep links for those independent statistics. Release 0.34 makes the latest complete traffic day explicit: J-1 when GitHub has published it, otherwise an honestly labelled J-2-or-older fallback.
