@@ -19,7 +19,7 @@ Signed webhooks provide low latency. Repository event polling provides reconcili
 
 One ordered repository registry drives the daemon. `GITHUB_REPO` is the primary scope and `GITHUB_REPOS` adds scopes. Each repository owns its Events baseline/ETag, Actions cursor and CI model, Traffic cycle and scheduler clocks. Maintenance advances repositories round-robin, one unit of work per event-loop turn. Normalized announcements then converge into the single persistent per-target IRC queue. Dashboard requests temporarily enter the selected repository context, render or serialize it, and restore the daemon's active scheduler context before returning; `/repo/<owner>/<repository>` is therefore a view, never a second worker.
 
-The reconciliation contract is restart-safe: webhook and polling observations of the same push converge on one fingerprint and one announcement, while a genuinely new polling event remains eligible. Public fixtures exercise both the overlap and catch-up paths without a GitHub connection.
+The reconciliation contract is restart-safe: webhook and polling observations of the same push converge on one fingerprint and one announcement, while a genuinely new polling event remains eligible. A new polling-only push whose Events payload omits commits may receive one commit-subject lookup after fingerprint deduplication. The lookup shares the existing GitHub rate-limit circuit and is never part of signed webhook admission; failure preserves the SHA-only announcement. Public fixtures exercise both the overlap and catch-up paths without a GitHub connection.
 
 GitHub Actions, repository traffic, public account inventory and RSS each have independent adaptive schedules. Exactly one maintenance family advances per event-loop turn so an optional slow source does not monopolize local HTTP or IRC work.
 
@@ -29,7 +29,7 @@ Completed Actions runs are normalized into a separate bounded history (30 days, 
 
 One normalized announcement becomes one queue record with an explicit target set. Every network/channel acknowledges delivery independently. A successful socket write first becomes a short-lived receipt; only expiry of the IRC rejection window turns it into a durable acknowledgement. Numeric 404/442 rejection clears the receipt, retains the queue record and makes the target error visible.
 
-Formatted rejection is retried once as plain UTF-8 for that channel only. If the plain retry is also rejected, health remains degraded and no success is invented. A record leaves the queue only after every active target has succeeded; partial progress survives state saves and restarts.
+Formatted rejection is retried once as plain UTF-8 for that channel only. If the plain retry is also rejected, health remains degraded and no success is invented. A record leaves the queue only after every active target has succeeded; partial progress survives state saves and restarts. When an announcement exceeds the IRC byte budget, descriptive text is shortened on a UTF-8 boundary while a trailing HTTP(S) destination remains intact.
 
 Configured target sets may intentionally shrink. On state load, inactive targets are retired from pending obligations while historical audit values remain intact. If all remaining targets were already acknowledged, the record completes immediately without replay. Undernet target ids remain channel-qualified so a primary target keeps the same identity when its optional secondary disappears.
 

@@ -12,7 +12,7 @@
       "commits": [
         {
           "sha": "1111111111111111111111111111111111111111",
-          "message": "Synthetic black-box push"
+          "message": "Synthetic black-box push\n\nSynthetic body must not reach IRC"
         }
       ]
     }

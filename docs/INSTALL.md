@@ -72,10 +72,11 @@ Add EpiKnet or Libera target ids to `IRC_REQUIRED_TARGETS` when those networks a
 Create a token for the account that can read the monitored repository. Use the narrowest repository selection and permissions compatible with the features you enable:
 
 - repository metadata/events for polling;
+- Contents read access for commit-subject enrichment on private repositories;
 - Actions read access for workflow monitoring and job enrichment;
 - repository traffic access for clone/view statistics.
 
-GitHub's traffic endpoints require the token owner to have suitable access to the repository. IRC GitWatch degrades visibly when an optional endpoint returns `403`; it does not silently relabel missing data.
+Public commit subjects can be fetched anonymously. GitHub's private commit and traffic endpoints require the token owner to have suitable access to the repository. IRC GitWatch degrades visibly when an optional endpoint returns `403`; it does not silently relabel missing data.
 
 Place the token only in `/etc/irc-gitwatch.env`, then enforce:
 

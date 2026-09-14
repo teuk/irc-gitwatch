@@ -26,6 +26,10 @@ sub record_check {
  my($name,$ok)=@_;push@checks,[$name,$ok?1:0];
 }
 
+sub plain_text {
+ my($text)=@_;$text//=q{};$text=~s/\x03(?:\d{1,2}(?:,\d{1,2})?)?//g;$text=~s/[\x02\x0f\x16\x1d\x1f]//g;$text;
+}
+
 sub fixture {
  my($name)=@_;my$path="$fixture_dir/$name.json";
  open my$fh,'<:raw',$path or die"cannot read $path: $!\n";local$/;my$body=<$fh>;close$fh;$body;
@@ -178,6 +182,8 @@ my $ok=eval{
  open my$state_fh,'<:raw',$state_file or die"cannot read state: $!\n";local$/;my$state=decode_json(<$state_fh>);close$state_fh;
  record_check('state.repository-isolation',ref($state->{repo_state})eq'HASH'&&ref($state->{repo_state}{lc$repo})eq'HASH'&&ref($state->{repo_state}{lc$repo2})eq'HASH'&&ref($state->{repo_state}{lc$repo3})eq'HASH');
  record_check('state.primary-legacy-view',ref($state->{event_seen})eq'HASH'&&$state->{state_version}==11);
+ my@push_text=map{plain_text($_->{text}//'')}grep{($_->{source}//'')eq'hook'}@{$state->{pending}||[]};
+ record_check('state.push-subject-sha-and-url',scalar grep{/Synthetic black-box push/&&/@ 1111111/&&!/Synthetic body/&&m{https://github[.]com/octocat/(?:Hello|Second)-World/commit/1111111111111111111111111111111111111111}}@push_text);
  1;
 };
 

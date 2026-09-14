@@ -20,7 +20,7 @@ binmode STDOUT, ':encoding(UTF-8)' or die "STDOUT UTF-8: $!";
 binmode STDERR, ':encoding(UTF-8)' or die "STDERR UTF-8: $!";
 $SIG{PIPE}='IGNORE'; # A proxy/client disconnect must never kill the daemon.
 
-use constant VERSION          => '0.34';
+use constant VERSION          => '0.35';
 use constant APP_NAME         => 'IRC GitWatch';
 use constant API_VERSION      => '2026-03-10';
 use constant MAX_IRC_BYTES    => 370;
@@ -48,6 +48,8 @@ my %CFG=(
  poll_enabled      => env_bool('GITHUB_POLL_ENABLED',1),
  reconcile         => env_int('GITHUB_RECONCILE_SECONDS',300,60,86400),
  events_max_pages  => env_int('GITHUB_EVENTS_MAX_PAGES',3,1,5),
+ commit_enrich     => env_bool('GITHUB_COMMIT_ENRICHMENT_ENABLED',1),
+ commit_enrich_max => env_int('GITHUB_COMMIT_ENRICHMENT_MAX_PER_SCAN',3,1,20),
  http_proxy        => env_text('GITHUB_HTTP_PROXY',''),
 
  hook_secret       => env_text('GITHUB_WEBHOOK_SECRET',''),
@@ -213,7 +215,7 @@ sub config_errors {
 sub config_check { my @e=config_errors(); logmsg('ERROR',$_) for @e; logmsg('INFO','Configuration check: OK') unless @e; @e?1:0 }
 
 # ── Process state ─────────────────────────────────────────────────────────────
-my %STATS=map {($_=>0)} qw(hook_received hook_valid hook_sent hook_dupe hook_invalid hook_suppressed hook_bad_signature hook_bad_content_type hook_missing_headers hook_bad_json hook_wrong_repo hook_read_rejected hook_disabled_requests http_requests http_bad_requests http_chunked_requests http_expect_continue hook_root_alias_hits dashboard_api_requests dashboard_api_errors poll_runs poll_pages poll_gap poll_new poll_sent poll_not_modified poll_errors actions_polls actions_pages actions_gap actions_new actions_sent actions_not_modified actions_errors actions_failures actions_success actions_recoveries actions_enriched actions_enrich_skipped actions_slow_alerts actions_missing_alerts actions_expect_cleared actions_flaky_alerts traffic_cycles traffic_requests traffic_errors traffic_forbidden account_polls account_pages account_not_modified account_errors account_repos_seen account_changes_detected broadcast_enqueued broadcast_completed broadcast_delivery_attempts broadcast_delivery_failures irc_delivery_rejected queue_dropped queue_partial_dropped rate_limit_hits irc_epiknet_sent irc_libera_sent irc_undernet_sent irc_undernet_teuk_sent irc_undernet_miaw_sent irc_epiknet_reconnects irc_libera_reconnects irc_undernet_reconnects irc_heartbeat_pings irc_heartbeat_timeouts irc_join_retries irc_join_rejects http_listener_starts command_throttled state_backups state_recoveries state_save_errors ops_degraded_alerts ops_recovery_alerts rss_polls rss_new rss_sent rss_not_modified rss_unchanged rss_errors);
+my %STATS=map {($_=>0)} qw(hook_received hook_valid hook_sent hook_dupe hook_invalid hook_suppressed hook_bad_signature hook_bad_content_type hook_missing_headers hook_bad_json hook_wrong_repo hook_read_rejected hook_disabled_requests http_requests http_bad_requests http_chunked_requests http_expect_continue hook_root_alias_hits dashboard_api_requests dashboard_api_errors poll_runs poll_pages poll_gap poll_new poll_sent poll_not_modified poll_errors push_enrich_requests push_enriched push_enrich_errors push_enrich_skipped actions_polls actions_pages actions_gap actions_new actions_sent actions_not_modified actions_errors actions_failures actions_success actions_recoveries actions_enriched actions_enrich_skipped actions_slow_alerts actions_missing_alerts actions_expect_cleared actions_flaky_alerts traffic_cycles traffic_requests traffic_errors traffic_forbidden account_polls account_pages account_not_modified account_errors account_repos_seen account_changes_detected broadcast_enqueued broadcast_completed broadcast_delivery_attempts broadcast_delivery_failures irc_delivery_rejected queue_dropped queue_partial_dropped rate_limit_hits irc_epiknet_sent irc_libera_sent irc_undernet_sent irc_undernet_teuk_sent irc_undernet_miaw_sent irc_epiknet_reconnects irc_libera_reconnects irc_undernet_reconnects irc_heartbeat_pings irc_heartbeat_timeouts irc_join_retries irc_join_rejects http_listener_starts command_throttled state_backups state_recoveries state_save_errors ops_degraded_alerts ops_recovery_alerts rss_polls rss_new rss_sent rss_not_modified rss_unchanged rss_errors);
 my %STATE=(etag=>'',event_seen=>{},deliveries=>{},fingerprints=>{},pending=>[],history=>[],broadcast_seq=>0,broadcast_history=>[],delivery_stats=>{},last_hook_ok=>0,last_hook_event=>'',last_hook_reject_reason=>'',last_hook_reject_at=>0,last_event_text=>'',last_event_source=>'',last_event_at=>0,actions_seen=>{},actions_etag=>'',last_actions_ok=>0,last_action_name=>'',last_action_conclusion=>'',last_action_url=>'',last_action_at=>0,ci_bad_state=>{},ci_running=>{},ci_slow_seen=>{},ci_expected=>{},ci_sha_seen=>{},ci_flap_state=>{},ci_enrich_pending=>[],ci_run_history=>[],traffic_clones=>{},traffic_views=>{},traffic_referrers=>[],traffic_paths=>[],traffic_history=>{},last_traffic_ok=>0,repo_state=>{},account_etag=>'',account_repos=>[],account_history=>{},account_changes=>[],last_account_ok=>0,rss_seen=>{},rss_etag=>'',rss_modified=>'',last_rss_ok=>0,last_rss_title=>'',last_rss_link=>'',rss_id_version=>0,rss_text_version=>0,rss_digest=>'',stats_version=>0,ops_health_key=>'',ops_health_since=>0,ops_health_alerted=>0,ops_degraded_announced=>0);
 my %RUN=(
  started=>time, stopping=>0,
@@ -496,6 +498,7 @@ my %HTTP_OPT=(agent=>'irc-gitwatch/'.VERSION,timeout=>15,verify_SSL=>1);
 if($CFG{http_proxy}=~m{^https?://}i){$HTTP_OPT{proxy}=$CFG{http_proxy}}
 else{@HTTP_OPT{qw(proxy http_proxy https_proxy)}=(undef,undef,undef);$HTTP_OPT{no_proxy}=[]}
 my $HTTP=HTTP::Tiny->new(%HTTP_OPT);
+my $COMMIT_HTTP=HTTP::Tiny->new(%HTTP_OPT,timeout=>5,max_size=>262_144);
 
 # ── Logging / IRC style ───────────────────────────────────────────────────────
 sub logmsg { my($lvl,$s)=@_; $s//=q{}; $s=~s/[\r\n]+/ /g; print STDERR '['.uc($lvl||'INFO')."] $s\n" }
@@ -586,6 +589,28 @@ sub irc_content {
 sub irc_short { my($s,$n)=@_;$s=irc_content($s);length($s)>$n?substr($s,0,$n-1).'…':$s }
 sub short { my($s,$n)=@_; $s=clean($s); length($s)>$n?substr($s,0,$n-1).'…':$s }
 sub byte_limit { my($s,$n)=@_; chop($s) while length(encode('UTF-8',$s))>$n; $s }
+sub byte_limit_preserving_url {
+ my($s,$n)=@_;$s//=q{};return$s if length(encode('UTF-8',$s))<=$n;
+ if($s=~/(\s+—\s+)(https?:\/\/[^\s\x00-\x1f]+)\z/i){
+  my$matched=$1.$2;my$suffix=' — '.$2;my$prefix=substr($s,0,length($s)-length($matched));my$ellipsis='…';
+  my$budget=$n-length(encode('UTF-8',$suffix))-length(encode('UTF-8',$ellipsis));
+  if($budget>0){$prefix=byte_limit($prefix,$budget);$prefix=~s/\s+\z//;return$prefix.$ellipsis.$suffix}
+ }
+ byte_limit($s,$n);
+}
+sub commit_subject {
+ my($s)=@_;$s=repair_mojibake($s//q{});$s=~s/\r\n?/\n/g;
+ for my$line(split/\n/,$s){$line=clean($line);return$line if$line ne''}
+ q{};
+}
+sub forum_display_title {
+ my($s)=@_;$s=irc_content($s//q{});$s=~s/\A(?:\*\*|__)\s*//;$s=~s/\s*(?:\*\*|__)\z//;$s;
+}
+sub github_push_url {
+ my($repo,$sha,$compare,$count)=@_;$repo=clean($repo);$sha=clean($sha);$compare=clean($compare//q{});
+ if(int($count||0)>1&&$compare=~m{\Ahttps://github[.]com/\Q$repo\E/compare/[^\s\x00-\x1f]+\z}){return$compare}
+ $sha ne''?"https://github.com/$repo/commit/$sha":"https://github.com/$repo";
+}
 sub maxn { $_[0]>$_[1]?$_[0]:$_[1] }
 sub age {
  my($t)=@_; return'never' unless$t; my$s=int(time-$t);
@@ -884,7 +909,7 @@ sub object_event {
 sub normalize_hook {
  my($name,$p)=@_;my$a=$p->{sender}{login}//'someone';my$r=$p->{repository}{full_name}//$CFG{repo};my$act=$p->{action}//'';
  return{kind=>'ping',repo=>$r,actor=>$a,title=>$p->{zen}//'pong'}if$name eq'ping';
- if($name eq'push'){(my$ref=$p->{ref}//'')=~s{^refs/heads/}{};my@c=@{$p->{commits}||[]};my$h=$p->{head_commit}||{};my$sha=$p->{after}||$h->{id}||'';return{kind=>'push',repo=>$r,actor=>$p->{pusher}{name}||$a,ref=>$ref,sha=>$sha,count=>defined$p->{size}?int$p->{size}:scalar@c,forced=>$p->{forced}?1:0,title=>$h->{message}||(@c?$c[-1]{message}:''),url=>$sha?"https://github.com/$r/commit/$sha":"https://github.com/$r"}}
+ if($name eq'push'){(my$ref=$p->{ref}//'')=~s{^refs/heads/}{};my@c=@{$p->{commits}||[]};my$h=$p->{head_commit}||{};my$sha=$p->{after}||$h->{id}||'';my$n=defined$p->{size}?int$p->{size}:scalar@c;my$title=commit_subject($h->{message}||(@c?$c[-1]{message}:''));return{kind=>'push',repo=>$r,actor=>$p->{pusher}{name}||$a,ref=>$ref,sha=>$sha,count=>$n,forced=>$p->{forced}?1:0,title=>$title,url=>github_push_url($r,$sha,$p->{compare},$n)}}
  if($name eq'issues'){my$o=$p->{issue}||{};my$e=object_event('issue',$act,$r,$a,$o,number=>'number',title=>'title',id=>'updated_at',url=>'html_url');$e->{id}//=$o->{id};return$e}
  if($name eq'issue_comment'){my$o=$p->{issue}||{};my$c=$p->{comment}||{};return{kind=>'issue_comment',action=>$act,repo=>$r,actor=>$a,number=>$o->{number},title=>$o->{title},id=>$c->{id},url=>$c->{html_url}||$o->{html_url}}}
  if($name eq'pull_request'){my$o=$p->{pull_request}||{};my$x=$act;$x='merged'if$x eq'closed'&&$o->{merged};return{kind=>'pr',action=>$x,repo=>$r,actor=>$a,number=>$o->{number}||$p->{number},title=>$o->{title},id=>$o->{updated_at}||$o->{id},url=>$o->{html_url}}}
@@ -913,7 +938,7 @@ sub normalize_hook {
 }
 sub normalize_poll {
  my($e)=@_;my$t=$e->{type}//'';my$p=$e->{payload}||{};my$r=$e->{repo}{name}||$CFG{repo};my$a=$e->{actor}{login}||'someone';
- if($t eq'PushEvent'){(my$ref=$p->{ref}//'')=~s{^refs/heads/}{};my@c=@{$p->{commits}||[]};my$n=defined$p->{distinct_size}?int$p->{distinct_size}:defined$p->{size}?int$p->{size}:scalar@c;my$sha=$p->{head}||(@c?$c[-1]{sha}:'');return{kind=>'push',repo=>$r,actor=>$a,ref=>$ref,sha=>$sha,count=>$n,title=>@c?$c[-1]{message}:'',url=>$sha?"https://github.com/$r/commit/$sha":"https://github.com/$r"}}
+ if($t eq'PushEvent'){(my$ref=$p->{ref}//'')=~s{^refs/heads/}{};my@c=@{$p->{commits}||[]};my$n=defined$p->{distinct_size}?int$p->{distinct_size}:defined$p->{size}?int$p->{size}:scalar@c;my$sha=$p->{head}||(@c?$c[-1]{sha}:'');return{kind=>'push',repo=>$r,actor=>$a,ref=>$ref,sha=>$sha,count=>$n,title=>commit_subject(@c?$c[-1]{message}:''),url=>github_push_url($r,$sha,q{},$n)}}
  if($t eq'IssuesEvent'){my$o=$p->{issue}||{};return{kind=>'issue',action=>$p->{action}||'',repo=>$r,actor=>$a,number=>$o->{number},title=>$o->{title},id=>$o->{updated_at}||$o->{id},url=>$o->{html_url}}}
  if($t eq'IssueCommentEvent'){my$o=$p->{issue}||{};my$c=$p->{comment}||{};return{kind=>'issue_comment',action=>$p->{action}||'',repo=>$r,actor=>$a,number=>$o->{number},title=>$o->{title},id=>$c->{id},url=>$c->{html_url}||$o->{html_url}}}
  if($t eq'PullRequestEvent'){my$o=$p->{pull_request}||{};my$x=$p->{action}||'';$x='merged'if$x eq'closed'&&$o->{merged};return{kind=>'pr',action=>$x,repo=>$r,actor=>$a,number=>$o->{number}||$p->{number},title=>$o->{title},id=>$o->{updated_at}||$o->{id},url=>$o->{html_url}}}
@@ -932,7 +957,7 @@ sub state_color { my($s)=@_; $s eq'success'?paint(3,$s):$s=~/^(?:failure|error)$
 sub numbered { my($icon,$e,$noun,$color)=@_;my$a=paint(7,bold(irc_content($e->{actor}||'someone')));my$t=irc_short($e->{title},105);$icon.' '.tag().": $a ".paint($color,irc_content($e->{action})||'updated')." $noun ".paint(10,'#'.($e->{number}//'?')).($t?" — $t":'')." — ".clean($e->{url}||"https://github.com/$CFG{repo}") }
 sub format_event_body {
  my($e)=@_;my$k=$e->{kind}||'generic';my$a=paint(7,bold(irc_content($e->{actor}||'someone')));my$u=clean($e->{url}||"https://github.com/$CFG{repo}");my$t=irc_short($e->{title},105);my$x=irc_content($e->{action});
- if($k eq'push'){my$n=int($e->{count}||0);my$ref=paint(10,irc_content($e->{ref}||'repository'));my$force=$e->{forced}?' '.paint(4,'[force]'):'';if($n){return icon('push').' '.tag().": $a ".paint(3,'pushed')." $n commit".($n==1?'':'s')." to $ref$force".($t?" — $t":'')." — $u"}my$sha=$e->{sha}?paint(14,substr(clean($e->{sha}),0,7)):'';return icon('push').' '.tag().": $a ".paint(3,'updated')." $ref".($sha?" @ $sha":'')."$force".($t?" — $t":'')." — $u"}
+ if($k eq'push'){my$n=int($e->{count}||0);my$ref=paint(10,irc_content($e->{ref}||'repository'));my$force=$e->{forced}?' '.paint(4,'[force]'):'';my$sha=$e->{sha}?paint(14,substr(clean($e->{sha}),0,7)):'';if($n){return icon('push').' '.tag().": $a ".paint(3,'pushed')." $n commit".($n==1?'':'s')." to $ref".($sha?" @ $sha":'')."$force".($t?" — $t":'')." — $u"}return icon('push').' '.tag().": $a ".paint(3,'updated')." $ref".($sha?" @ $sha":'')."$force".($t?" — $t":'')." — $u"}
  return numbered(icon('issue'),$e,'issue',3)if$k eq'issue'; if($k eq'issue_comment'){my$e2={%$e,action=>'commented'};return numbered(icon('comment'),$e2,'on issue',3)} return numbered(icon('pr'),$e,'PR',6)if$k eq'pr';
  if($k eq'review_comment'){my$e2={%$e,action=>'commented'};return numbered(icon('comment'),$e2,'on PR',6)}
  return numbered(icon('review'),$e,$k eq'review_thread'?'review thread on PR':'PR',6)if$k=~/^(?:review|review_thread)$/;
@@ -1009,6 +1034,24 @@ sub github_rest_allowed {
  if($until&&time>=$until){$RUN{rate_block_until}=0;$RUN{rate_block_reason}='';return 1}
  time>=$until;
 }
+sub commit_subject_from_response {
+ my($r)=@_;return q{} unless$r&&ref($r)eq'HASH'&&int($r->{status}||0)==200;
+ my$d=eval{decode_json($r->{content}//q{})};return q{} unless$d&&ref($d)eq'HASH'&&ref($d->{commit})eq'HASH';
+ commit_subject($d->{commit}{message}//q{});
+}
+sub enrich_poll_push {
+ my($e,$provided_response)=@_;return 0 unless$e&&ref($e)eq'HASH'&&($e->{kind}||q{})eq'push'&&commit_subject($e->{title}//q{}) eq q{};
+ if(!$CFG{commit_enrich}){$STATS{push_enrich_skipped}++;return 0}
+ my$repo=clean($e->{repo}//q{});my$sha=clean($e->{sha}//q{});
+ if(!repo_spec($repo)||$sha!~m{\A[0-9a-f]{7,64}\z}i||!github_rest_allowed()){$STATS{push_enrich_skipped}++;return 0}
+ $STATS{push_enrich_requests}++;
+ my$r=defined($provided_response)?$provided_response:eval{$COMMIT_HTTP->get("https://api.github.com/repos/$repo/commits/$sha",{headers=>api_headers($RUN{token},0)})};
+ if(!$r||ref($r)ne'HASH'){$STATS{push_enrich_errors}++;return 0}
+ update_rate($r);note_rate_limit($r,"commit enrichment for $repo",1);note_github_success($r);
+ my$title=commit_subject_from_response($r);
+ if($title eq q{}){$STATS{push_enrich_errors}++;return 0}
+ $e->{title}=$title;$STATS{push_enriched}++;1;
+}
 sub github_limit_text { github_rest_allowed()?'ready':'paused '.rate_resume_text() }
 sub auth_short { $RUN{auth_state}eq'verified'&&$RUN{auth_events}eq'ok'?'TOKEN OK':$RUN{auth_state}eq'rejected'?'TOKEN BAD':$RUN{auth_state}eq'anonymous'?'ANONYMOUS':$RUN{auth_state}eq'verified'?'TOKEN LIMITED':'AUTH ERROR' }
 sub auth_check {
@@ -1076,7 +1119,7 @@ sub fetch_events_page {
  {items=>$ev,next=>next_link($r),not_modified=>0};
 }
 sub process_events_batch {
- my($fresh,$ev)=@_;my%once;
+ my($fresh,$ev)=@_;my%once;my$enrichment_budget=$CFG{commit_enrich_max};
  my@uniq=grep{!defined($_->{id})||!$once{$_->{id}}++}@$ev;$ev=\@uniq;
  if($$fresh){
   $STATE{event_seen}{$_->{id}}=time for grep{defined$_->{id}}@$ev;$$fresh=0;save_state();return 1;
@@ -1084,7 +1127,7 @@ sub process_events_batch {
  my@new=grep{defined$_->{id}&&!$STATE{event_seen}{$_->{id}}}@$ev;$STATS{poll_new}+=scalar@new;
  for my$raw(reverse@new){
   my$n=normalize_poll($raw);kick_actions()if($n->{kind}||'')eq'push';my$f=fingerprint($n);
-  if(!$STATE{fingerprints}{$f}){expect_ci_for_push($n)if($n->{kind}||'')eq'push';$STATE{fingerprints}{$f}=time;enqueue(format_event($n),'poll',1)}
+  if(!$STATE{fingerprints}{$f}){if(($n->{kind}||'')eq'push'&&commit_subject($n->{title}//q{}) eq q{}){if($enrichment_budget>0){$enrichment_budget--;enrich_poll_push($n)}else{$STATS{push_enrich_skipped}++}}expect_ci_for_push($n)if($n->{kind}||'')eq'push';$STATE{fingerprints}{$f}=time;enqueue(format_event($n),'poll',1)}
   $STATE{event_seen}{$raw->{id}}=time;
  }
  $STATE{event_seen}{$_->{id}}=time for grep{defined$_->{id}}@$ev;save_state();1;
@@ -1901,7 +1944,7 @@ sub parse_rss {
  \@out;
 }
 sub format_rss {
- my($i)=@_;my$title=irc_short($i->{title}||'Forum update',125);my$link=clean($i->{link}||$CFG{rss_url});
+ my($i)=@_;my$title=irc_short(forum_display_title($i->{title}||'Forum update'),125);my$link=clean($i->{link}||$CFG{rss_url});
  my$who=irc_content($i->{author}||'');my$cat=irc_content($i->{category}||'');
  my$meta='';
  $meta.=' by '.paint(7,bold($who)) if$who ne'';
@@ -2052,7 +2095,7 @@ sub irc_msg {
  my($net,$target,$text,$force_plain)=@_;return 0 unless$net;
  my$c=channel_config($net,$target);my$plain=defined($force_plain)?($force_plain?1:0):($c&&$c->{plain_only}?1:0);
  $text=plain_irc($text) if$plain;
- my$reserve=$CFG{irc_colors}&&!$plain?1:0;$text=byte_limit($text,MAX_IRC_BYTES-$reserve);
+ my$reserve=$CFG{irc_colors}&&!$plain?1:0;$text=byte_limit_preserving_url($text,MAX_IRC_BYTES-$reserve);
  $text.=$R if$CFG{irc_colors}&&!$plain&&$text!~/\Q$R\E\z/;
  irc_raw($net,'PRIVMSG '.$target.' :'.$text);
 }
@@ -2682,7 +2725,7 @@ sub command {
    'views '.paint(10,$aud->{views}).' / '.paint(10,$aud->{view_uniques}.' unique visitors').$s.
    'today '.paint(10,$aud->{today_clones}.' clones / '.$aud->{today_clone_uniques}.' unique · '.$aud->{today_views}.' views / '.$aud->{today_view_uniques}.' unique'));
   irc_msg($net,$r,icon('webhook').' '.paint(11,bold('Webhook')).$s.'received '.paint(10,$STATS{hook_received}).$s.'valid '.paint(3,$STATS{hook_valid}).$s.'sent '.paint(3,$STATS{hook_sent}).$s.'dupes '.paint(14,$STATS{hook_dupe}).$s.'rejected '.paint($STATS{hook_invalid}?4:3,$STATS{hook_invalid}).$s.'sig/hdr/json/repo '.paint(14,join('/',@STATS{qw(hook_bad_signature hook_missing_headers hook_bad_json hook_wrong_repo)})));
-  irc_msg($net,$r,icon('refresh').' '.paint(11,bold('GitHub events')).$s.'polls '.paint(10,$STATS{poll_runs}).$s.'pages '.paint(10,$STATS{poll_pages}).$s.'new '.paint(3,$STATS{poll_new}).$s.'sent '.paint(3,$STATS{poll_sent}).$s.'304 '.paint(14,$STATS{poll_not_modified}).$s.'gaps '.paint($STATS{poll_gap}?8:3,$STATS{poll_gap}).$s.'errors '.paint($STATS{poll_errors}?4:3,$STATS{poll_errors}));
+  irc_msg($net,$r,icon('refresh').' '.paint(11,bold('GitHub events')).$s.'polls '.paint(10,$STATS{poll_runs}).$s.'pages '.paint(10,$STATS{poll_pages}).$s.'new '.paint(3,$STATS{poll_new}).$s.'sent '.paint(3,$STATS{poll_sent}).$s.'commit subjects '.paint(10,$STATS{push_enriched}.'/'.$STATS{push_enrich_requests}).$s.'enrich errors/skips '.paint(($STATS{push_enrich_errors}?4:14),$STATS{push_enrich_errors}.'/'.$STATS{push_enrich_skipped}).$s.'304 '.paint(14,$STATS{poll_not_modified}).$s.'gaps '.paint($STATS{poll_gap}?8:3,$STATS{poll_gap}).$s.'errors '.paint($STATS{poll_errors}?4:3,$STATS{poll_errors}));
   irc_msg($net,$r,icon('ci').' '.paint(11,bold('GitHub Actions')).$s.'polls '.paint(10,$STATS{actions_polls}).$s.'pages '.paint(10,$STATS{actions_pages}).$s.'new '.paint(3,$STATS{actions_new}).$s.'fail '.paint($STATS{actions_failures}?4:3,$STATS{actions_failures}).$s.'recovered '.paint(3,$STATS{actions_recoveries}).$s.'slow '.paint(14,$STATS{actions_slow_alerts}).$s.'flaky '.paint(14,$STATS{actions_flaky_alerts}).$s.'sent '.paint(3,$STATS{actions_sent}).$s.'enrich skip '.paint(14,$STATS{actions_enrich_skipped}).$s.'304 '.paint(14,$STATS{actions_not_modified}).$s.'gaps '.paint($STATS{actions_gap}?8:3,$STATS{actions_gap}).$s.'errors '.paint($STATS{actions_errors}?4:3,$STATS{actions_errors}));
   irc_msg($net,$r,icon('stats').' '.paint(11,bold('GitHub Traffic')).$s.'state '.paint(traffic_state()eq'online'?3:traffic_state()eq'error'?4:8,uc(traffic_state())).$s.'cycles '.paint(10,$STATS{traffic_cycles}).$s.'requests '.paint(10,$STATS{traffic_requests}).$s.'403 '.paint($STATS{traffic_forbidden}?8:3,$STATS{traffic_forbidden}).$s.'errors '.paint($STATS{traffic_errors}?4:3,$STATS{traffic_errors}).$s.'last '.paint(14,$STATE{last_traffic_ok}?age($STATE{last_traffic_ok}):'never'));
   my$pa=account_summary();irc_msg($net,$r,icon('repo').' '.paint(11,bold($CFG{account}.' public portfolio')).$s.'state '.paint(account_state()eq'online'?3:account_state()eq'error'?4:8,uc(account_state())).$s.'repos '.paint(10,$pa->{repositories}).$s.'stars '.paint(10,$pa->{stars}).$s.'polls/pages '.paint(14,$STATS{account_polls}.'/'.$STATS{account_pages}).$s.'304 '.paint(14,$STATS{account_not_modified}).$s.'errors '.paint($STATS{account_errors}?4:3,$STATS{account_errors}).$s.'last '.paint(14,$STATE{last_account_ok}?age($STATE{last_account_ok}):'never'));
@@ -3411,7 +3454,7 @@ sub dashboard_html {
  for my$h(@hist){$history_html.='<div class="history-row"><span class="source">'.html_escape(uc($h->{source}||'event')).'</span> <span class="muted">'.html_escape($h->{at}?age($h->{at}):'time unknown').'</span> '.html_linkify(repair_activity_text($h->{text},$h->{source})).'</div>'}
  $history_html='<div class="small">No activity history yet</div>' if$history_html eq'';
  my$hook_stats=html_escape("recv $STATS{hook_received} · valid $STATS{hook_valid} · sent $STATS{hook_sent} · dupes $STATS{hook_dupe} · hidden $STATS{hook_suppressed} · rejected $STATS{hook_invalid} · sig $STATS{hook_bad_signature} · media $STATS{hook_bad_content_type} · hdr $STATS{hook_missing_headers} · json $STATS{hook_bad_json} · repo $STATS{hook_wrong_repo}");
- my$poll_stats=html_escape("runs $STATS{poll_runs} · pages $STATS{poll_pages} · new $STATS{poll_new} · sent $STATS{poll_sent} · 304 $STATS{poll_not_modified} · gaps $STATS{poll_gap} · errors $STATS{poll_errors}");
+ my$poll_stats=html_escape("runs $STATS{poll_runs} · pages $STATS{poll_pages} · new $STATS{poll_new} · sent $STATS{poll_sent} · commit subjects $STATS{push_enriched}/$STATS{push_enrich_requests} · enrich errors $STATS{push_enrich_errors} · skipped $STATS{push_enrich_skipped} · 304 $STATS{poll_not_modified} · gaps $STATS{poll_gap} · errors $STATS{poll_errors}");
  my$actions_stats=html_escape("polls $STATS{actions_polls} · pages $STATS{actions_pages} · new $STATS{actions_new} · failures $STATS{actions_failures} · recovered $STATS{actions_recoveries} · slow $STATS{actions_slow_alerts} · missing $STATS{actions_missing_alerts} · flaky $STATS{actions_flaky_alerts} · sent $STATS{actions_sent} · enriched $STATS{actions_enriched} · enrich skipped $STATS{actions_enrich_skipped} · 304 $STATS{actions_not_modified} · gaps $STATS{actions_gap} · errors $STATS{actions_errors}");
  my$rss_stats=html_escape("polls $STATS{rss_polls} · new $STATS{rss_new} · sent $STATS{rss_sent} · 304 $STATS{rss_not_modified} · same $STATS{rss_unchanged} · errors $STATS{rss_errors}");
 
@@ -3590,7 +3633,7 @@ sub status_payload {
   queue=>scalar(@{$STATE{pending}}),queue_detail=>queue_snapshot(),history_count=>scalar(@{$STATE{history}}),last_event_source=>$STATE{last_event_source}||'',last_event_at=>$STATE{last_event_at}||0,
   counters=>{
    webhook=>{received=>$STATS{hook_received},valid=>$STATS{hook_valid},sent=>$STATS{hook_sent},duplicates=>$STATS{hook_dupe},suppressed=>$STATS{hook_suppressed},rejected=>$STATS{hook_invalid},bad_signature=>$STATS{hook_bad_signature},bad_content_type=>$STATS{hook_bad_content_type},missing_headers=>$STATS{hook_missing_headers},invalid_json=>$STATS{hook_bad_json},wrong_repo=>$STATS{hook_wrong_repo},read_rejected=>$STATS{hook_read_rejected},disabled=>$STATS{hook_disabled_requests}},
-   github_poll=>{runs=>$STATS{poll_runs},pages=>$STATS{poll_pages},gaps=>$STATS{poll_gap},new=>$STATS{poll_new},sent=>$STATS{poll_sent},not_modified=>$STATS{poll_not_modified},errors=>$STATS{poll_errors}},
+   github_poll=>{runs=>$STATS{poll_runs},pages=>$STATS{poll_pages},gaps=>$STATS{poll_gap},new=>$STATS{poll_new},sent=>$STATS{poll_sent},not_modified=>$STATS{poll_not_modified},errors=>$STATS{poll_errors},commit_enrichment_enabled=>$CFG{commit_enrich}?1:0,commit_enrichment_max_per_scan=>$CFG{commit_enrich_max},commit_enrichment_requests=>$STATS{push_enrich_requests},commit_enriched=>$STATS{push_enriched},commit_enrichment_errors=>$STATS{push_enrich_errors},commit_enrichment_skipped=>$STATS{push_enrich_skipped}},
    actions=>{polls=>$STATS{actions_polls},pages=>$STATS{actions_pages},gaps=>$STATS{actions_gap},new=>$STATS{actions_new},failures=>$STATS{actions_failures},recoveries=>$STATS{actions_recoveries},slow_alerts=>$STATS{actions_slow_alerts},missing_alerts=>$STATS{actions_missing_alerts},flaky_alerts=>$STATS{actions_flaky_alerts},expect_cleared=>$STATS{actions_expect_cleared},sent=>$STATS{actions_sent},enriched=>$STATS{actions_enriched},enrich_skipped=>$STATS{actions_enrich_skipped},not_modified=>$STATS{actions_not_modified},errors=>$STATS{actions_errors}},
    traffic=>{cycles=>$STATS{traffic_cycles},requests=>$STATS{traffic_requests},errors=>$STATS{traffic_errors},forbidden=>$STATS{traffic_forbidden}},
    account=>{polls=>$STATS{account_polls},pages=>$STATS{account_pages},not_modified=>$STATS{account_not_modified},errors=>$STATS{account_errors},repos_seen=>$STATS{account_repos_seen},changes_detected=>$STATS{account_changes_detected}},
@@ -3695,7 +3738,7 @@ sub prometheus_metrics {
  my$ss=state_status();push@out,'# TYPE githubwatch_state_primary_valid gauge';push@out,'githubwatch_state_primary_valid '.($ss->{primary}eq'ok'?1:0);push@out,'# TYPE githubwatch_state_backup_valid gauge';push@out,'githubwatch_state_backup_valid '.($ss->{backup}eq'ok'?1:0);push@out,'# TYPE githubwatch_ops_alerts_enabled gauge';push@out,'githubwatch_ops_alerts_enabled '.($CFG{ops_alerts}?1:0);
  my@c=(
   ['githubwatch_http_requests_total',$STATS{http_requests}],['githubwatch_dashboard_api_requests_total',$STATS{dashboard_api_requests}],['githubwatch_dashboard_api_errors_total',$STATS{dashboard_api_errors}],['githubwatch_http_bad_requests_total',$STATS{http_bad_requests}],['githubwatch_http_chunked_requests_total',$STATS{http_chunked_requests}],['githubwatch_http_expect_continue_total',$STATS{http_expect_continue}],['githubwatch_webhook_root_alias_hits_total',$STATS{hook_root_alias_hits}],['githubwatch_webhook_received_total',$STATS{hook_received}],['githubwatch_webhook_valid_total',$STATS{hook_valid}],['githubwatch_webhook_duplicate_total',$STATS{hook_dupe}],['githubwatch_webhook_suppressed_total',$STATS{hook_suppressed}],['githubwatch_webhook_rejected_total',$STATS{hook_invalid}],['githubwatch_webhook_bad_signature_total',$STATS{hook_bad_signature}],['githubwatch_webhook_bad_content_type_total',$STATS{hook_bad_content_type}],['githubwatch_webhook_missing_headers_total',$STATS{hook_missing_headers}],['githubwatch_webhook_invalid_json_total',$STATS{hook_bad_json}],['githubwatch_webhook_wrong_repo_total',$STATS{hook_wrong_repo}],['githubwatch_webhook_read_rejected_total',$STATS{hook_read_rejected}],
-  ['githubwatch_events_polls_total',$STATS{poll_runs}],['githubwatch_events_errors_total',$STATS{poll_errors}],
+  ['githubwatch_events_polls_total',$STATS{poll_runs}],['githubwatch_events_errors_total',$STATS{poll_errors}],['githubwatch_push_commit_enrichment_requests_total',$STATS{push_enrich_requests}],['githubwatch_push_commit_enriched_total',$STATS{push_enriched}],['githubwatch_push_commit_enrichment_errors_total',$STATS{push_enrich_errors}],['githubwatch_push_commit_enrichment_skipped_total',$STATS{push_enrich_skipped}],
   ['githubwatch_actions_polls_total',$STATS{actions_polls}],['githubwatch_actions_failures_total',$STATS{actions_failures}],['githubwatch_actions_recoveries_total',$STATS{actions_recoveries}],['githubwatch_actions_slow_alerts_total',$STATS{actions_slow_alerts}],['githubwatch_actions_missing_alerts_total',$STATS{actions_missing_alerts}],['githubwatch_actions_flaky_alerts_total',$STATS{actions_flaky_alerts}],['githubwatch_actions_errors_total',$STATS{actions_errors}],
   ['githubwatch_broadcast_enqueued_total',$STATS{broadcast_enqueued}],['githubwatch_broadcast_completed_total',$STATS{broadcast_completed}],['githubwatch_broadcast_delivery_attempts_total',$STATS{broadcast_delivery_attempts}],['githubwatch_broadcast_delivery_failures_total',$STATS{broadcast_delivery_failures}],['githubwatch_irc_delivery_rejected_total',$STATS{irc_delivery_rejected}],
   ['githubwatch_traffic_cycles_total',$STATS{traffic_cycles}],['githubwatch_traffic_requests_total',$STATS{traffic_requests}],['githubwatch_traffic_errors_total',$STATS{traffic_errors}],['githubwatch_traffic_forbidden_total',$STATS{traffic_forbidden}],
@@ -4094,6 +4137,13 @@ events.fingerprint.sha-difference
 events.public-event-filter
 irc.control-code-cleaning
 events.push-zero-commit-format
+events.commit-subject-first-line
+events.webhook-push-subject-sha
+events.webhook-multi-push-compare-url
+events.poll-commit-response-subject
+events.poll-missing-push-enrichment
+events.poll-enrichment-disabled-fallback
+irc.trailing-url-byte-preservation
 utf8.encoded-byte-length
 config.default-profile-valid
 dashboard.shell-contract
@@ -4109,6 +4159,7 @@ rss.identity-stability
 rss.atom-title
 rss.atom-link
 rss.irc-format
+rss.outer-markdown-cleaning
 rss.dashboard-section
 utf8.xml-decoding
 utf8.windows1252-mojibake-repair
@@ -4269,7 +4320,16 @@ sub selftest {
  my$wh=normalize_hook('push',{sender=>{login=>'octocat'},pusher=>{name=>'Different'},repository=>{full_name=>$CFG{repo}},ref=>'refs/heads/master',after=>'abc123',size=>1,commits=>[{id=>'abc123',message=>'hello'}],head_commit=>{id=>'abc123',message=>'hello'}});
  my$po=normalize_poll({type=>'PushEvent',actor=>{login=>'octocat'},repo=>{name=>$CFG{repo}},payload=>{ref=>'refs/heads/master',head=>'abc123',size=>1,commits=>[{sha=>'abc123',message=>'hello'}]}});
  my%other=%$wh;$other{sha}='different';push@t,fingerprint($wh)eq fingerprint($po);push@t,fingerprint($wh)ne fingerprint(\%other);push@t,public_event('push')&&!public_event('secret_scanning_alert');
- push@t,clean("hello\x03".'04evil' . "\x02")eq'hello 04evil';push@t,format_event({kind=>'push',repo=>$CFG{repo},actor=>'teuk',ref=>'master',sha=>'abc123',count=>0,url=>'https://x'})!~/0 commits/;push@t,length(encode('UTF-8','ANONYMOUS — UTF-8 ✓'))>length('ANONYMOUS — UTF-8 ✓');push@t,!config_errors();
+ push@t,clean("hello\x03".'04evil' . "\x02")eq'hello 04evil';
+ push@t,format_event({kind=>'push',repo=>$CFG{repo},actor=>'teuk',ref=>'master',sha=>'abc123',count=>0,url=>'https://x'})!~/0 commits/;
+ push@t,!!(commit_subject("\n  First useful line  \r\nLong body")eq'First useful line');
+ my$wh_text=plain_irc(format_event($wh));push@t,!!($wh_text=~/pushed 1 commit to master @ abc123 — hello — https:\/\//);
+ my$compare="https://github.com/$CFG{repo}/compare/old...new";push@t,!!(github_push_url($CFG{repo},'abc123',$compare,2)eq$compare&&github_push_url($CFG{repo},'abc123','https://example.test/escape',2)eq"https://github.com/$CFG{repo}/commit/abc123");
+ push@t,!!(commit_subject_from_response({status=>200,content=>encode_json({commit=>{message=>"Enriched subject\n\nLong body"}})})eq'Enriched subject');
+ my@old_push_stats=@STATS{qw(push_enrich_requests push_enriched push_enrich_errors push_enrich_skipped)};my$missing_push=normalize_poll({type=>'PushEvent',actor=>{login=>'octocat'},repo=>{name=>$CFG{repo}},payload=>{ref=>'refs/heads/main',head=>'f'x40}});my$enriched=enrich_poll_push($missing_push,{status=>200,success=>1,headers=>{},content=>encode_json({commit=>{message=>"Fetched from commit API\nBody"}})});push@t,!!($enriched&&$missing_push->{title}eq'Fetched from commit API'&&$STATS{push_enrich_requests}==$old_push_stats[0]+1&&$STATS{push_enriched}==$old_push_stats[1]+1);
+ my$old_commit_enrich=$CFG{commit_enrich};$CFG{commit_enrich}=0;my$disabled_push=normalize_poll({type=>'PushEvent',actor=>{login=>'octocat'},repo=>{name=>$CFG{repo}},payload=>{ref=>'refs/heads/main',head=>'e'x40}});my$disabled=enrich_poll_push($disabled_push,{status=>200,success=>1,headers=>{},content=>encode_json({commit=>{message=>'Must not be used'}})});push@t,!!(!$disabled&&$disabled_push->{title}eq''&&$STATS{push_enrich_requests}==$old_push_stats[0]+1&&$STATS{push_enrich_skipped}==$old_push_stats[3]+1);$CFG{commit_enrich}=$old_commit_enrich;@STATS{qw(push_enrich_requests push_enriched push_enrich_errors push_enrich_skipped)}=@old_push_stats;
+ my$long_url='https://github.com/octocat/Hello-World/commit/'.('f'x40);my$bounded=byte_limit_preserving_url(('Long subject 'x40).' — '.$long_url,150);push@t,!!(length(encode('UTF-8',$bounded))<=150&&$bounded=~/… — \Q$long_url\E\z/);
+ push@t,length(encode('UTF-8','ANONYMOUS — UTF-8 ✓'))>length('ANONYMOUS — UTF-8 ✓');push@t,!config_errors();
  my$html=dashboard_html();push@t,!!($html=~/<title>IRC GitWatch/&&$html=~/<main>/);
  push@t,$CFG{token}eq''||index($html,$CFG{token})<0;
  push@t,$CFG{hook_secret}eq''||index($html,$CFG{hook_secret})<0;
@@ -4292,6 +4352,7 @@ sub selftest {
  push@t,ref($ap)eq'ARRAY'&&@$ap==1&&$ap->[0]{title}eq'Atom title';
  push@t,$ap->[0]{link}eq'https://teuk.org/forum/t/1';
  push@t,!!(format_rss($rp->[0])=~/Forum/&&format_rss($rp->[0])=~m{/t/999});
+ my$wrapped_rss={%{$rp->[0]},title=>'** MB736 — Wrapped forum title **'};my$wrapped_text=plain_irc(format_rss($wrapped_rss));push@t,!!($wrapped_text=~/MB736 — Wrapped forum title/&&$wrapped_text!~/\*\*/);
  push@t,index(dashboard_html(),'Forum RSS')>=0;
 
  my$utf8_original="📰 MB683 à Keep the Security Scroll";
@@ -4451,7 +4512,7 @@ sub selftest {
  @STATE{qw(last_hook_reject_reason last_hook_reject_at)}=($old_rej_reason,$old_rej_at);@STATS{qw(hook_invalid hook_bad_signature)}=($old_invalid,$old_sig);
 
  my$qcheck=queue_snapshot();push@t,ref($qcheck)eq'HASH'&&exists$qcheck->{total}&&exists$qcheck->{oldest_at}&&!(grep{!exists$qcheck->{$_->{id}}||!exists$qcheck->{$_->{id}.'_oldest_at'}}enabled_nets());
- my$pm=prometheus_metrics();push@t,$pm=~/githubwatch_info/&&$pm=~/githubwatch_ci_running_current/&&$pm=~/githubwatch_ci_expected_current/&&$pm=~/githubwatch_ci_flaky_current/&&$pm=~/githubwatch_webhook_bad_signature_total/&&$pm=~/githubwatch_queue_pending_oldest_seconds/&&$pm=~/githubwatch_irc_heartbeat_pings_total/&&$pm=~/githubwatch_github_latest_daily_clones/&&$pm=~/githubwatch_github_last_closed_daily_clones/&&$pm=~/githubwatch_github_last_closed_daily_clone_uniques/&&$pm=~/githubwatch_github_traffic_history_days/&&$pm!~/GITHUB_TOKEN/;
+ my$pm=prometheus_metrics();push@t,$pm=~/githubwatch_info/&&$pm=~/githubwatch_ci_running_current/&&$pm=~/githubwatch_ci_expected_current/&&$pm=~/githubwatch_ci_flaky_current/&&$pm=~/githubwatch_webhook_bad_signature_total/&&$pm=~/githubwatch_push_commit_enrichment_requests_total/&&$pm=~/githubwatch_push_commit_enriched_total/&&$pm=~/githubwatch_queue_pending_oldest_seconds/&&$pm=~/githubwatch_irc_heartbeat_pings_total/&&$pm=~/githubwatch_github_latest_daily_clones/&&$pm=~/githubwatch_github_last_closed_daily_clones/&&$pm=~/githubwatch_github_last_closed_daily_clone_uniques/&&$pm=~/githubwatch_github_traffic_history_days/&&$pm!~/GITHUB_TOKEN/;
 
  my$old_state_sf=$CFG{state_file};my$old_sb=$CFG{state_backup};my$sf="/tmp/githubwatch-state-v018-selftest-$$.json";$CFG{state_file}=$sf;$CFG{state_backup}=1;unlink$sf;unlink"$sf.bak";
  my($wok,$werr)=write_raw_atomic_0600($sf,encode_json({state_version=>6,saved_at=>123,foo=>'bar'}));push@t,$wok;
@@ -4668,7 +4729,7 @@ sub selftest {
  push@t,defined($text_decoded)&&$text_decoded eq$json_chars;
 
  my$sp=status_payload();
- push@t,ref($sp)eq'HASH'&&$sp->{version}eq VERSION&&exists$sp->{rss}&&exists$sp->{github_api}&&exists$sp->{github_actions}&&exists$sp->{current_ci_running}&&exists$sp->{current_ci_expected}&&exists$sp->{current_ci_flaky}&&ref($sp->{webhook_detail})eq'HASH'&&!ref($sp->{queue})&&ref($sp->{queue_detail})eq'HASH'&&ref($sp->{irc})eq'HASH'&&exists$sp->{irc}{undernet}&&ref($sp->{irc}{targets})eq'ARRAY'&&!(grep{!exists$_->{joined}}@{$sp->{irc}{targets}})&&ref($sp->{http_listener})eq'HASH'&&ref($sp->{github_traffic})eq'HASH'&&ref($sp->{github_account})eq'HASH'&&ref($sp->{github_account}{changes})eq'ARRAY'&&ref($sp->{broadcast})eq'HASH'&&ref($sp->{broadcast}{targets})eq'ARRAY'&&ref($sp->{state})eq'HASH'&&ref($sp->{counters})eq'HASH'&&ref($sp->{counters}{traffic})eq'HASH'&&ref($sp->{counters}{account})eq'HASH'&&exists$sp->{last_event_at};
+ push@t,ref($sp)eq'HASH'&&$sp->{version}eq VERSION&&exists$sp->{rss}&&exists$sp->{github_api}&&exists$sp->{github_actions}&&exists$sp->{current_ci_running}&&exists$sp->{current_ci_expected}&&exists$sp->{current_ci_flaky}&&ref($sp->{webhook_detail})eq'HASH'&&!ref($sp->{queue})&&ref($sp->{queue_detail})eq'HASH'&&ref($sp->{irc})eq'HASH'&&exists$sp->{irc}{undernet}&&ref($sp->{irc}{targets})eq'ARRAY'&&!(grep{!exists$_->{joined}}@{$sp->{irc}{targets}})&&ref($sp->{http_listener})eq'HASH'&&ref($sp->{github_traffic})eq'HASH'&&ref($sp->{github_account})eq'HASH'&&ref($sp->{github_account}{changes})eq'ARRAY'&&ref($sp->{broadcast})eq'HASH'&&ref($sp->{broadcast}{targets})eq'ARRAY'&&ref($sp->{state})eq'HASH'&&ref($sp->{counters})eq'HASH'&&ref($sp->{counters}{github_poll})eq'HASH'&&exists$sp->{counters}{github_poll}{commit_enriched}&&ref($sp->{counters}{traffic})eq'HASH'&&ref($sp->{counters}{account})eq'HASH'&&exists$sp->{last_event_at};
  push@t,index(encode_json($sp),$CFG{hook_secret})<0 if$CFG{hook_secret}ne'';
  push@t,index(encode_json($sp),$CFG{token})<0 if$CFG{token}ne'';
 
@@ -4747,10 +4808,10 @@ sub reconciliation_test_fixture_cli {
  load_state();my$spec=repo_spec_query($repo_name//'');if(!$spec){print STDERR "unknown configured repository\n";return 64}
  my$out=with_repo_context($spec,sub{
   my$fresh=$mode eq'baseline'?1:0;process_events_batch(\$fresh,$events);
-  my@pending_sources=map{clean($_->{source}||'')}@{$STATE{pending}};my@pending_targets;
+  my@pending_sources=map{clean($_->{source}||'')}@{$STATE{pending}};my@pending_texts=map{plain_irc($_->{text}||'')}@{$STATE{pending}};my@pending_targets;
   for my$item(@{$STATE{pending}}){my$targets=ref($item->{targets})eq'ARRAY'?$item->{targets}:[];push@pending_targets,[map{clean($_)}@$targets]}
   my@history_sources=map{clean($_->{source}||'')}@{$STATE{history}};
-  +{repo=>$CFG{repo},mode=>$mode,events=>scalar(@$events),event_seen=>scalar(keys%{$STATE{event_seen}}),fingerprints=>scalar(keys%{$STATE{fingerprints}}),deliveries=>scalar(keys%{$STATE{deliveries}}),pending=>scalar(@{$STATE{pending}}),pending_sources=>\@pending_sources,pending_targets=>\@pending_targets,history_sources=>\@history_sources,broadcast_enqueued=>int($STATS{broadcast_enqueued}||0),poll_new=>int($STATS{poll_new}||0),poll_sent=>int($STATS{poll_sent}||0),hook_valid=>int($STATS{hook_valid}||0),hook_dupe=>int($STATS{hook_dupe}||0)};
+  +{repo=>$CFG{repo},mode=>$mode,events=>scalar(@$events),event_seen=>scalar(keys%{$STATE{event_seen}}),fingerprints=>scalar(keys%{$STATE{fingerprints}}),deliveries=>scalar(keys%{$STATE{deliveries}}),pending=>scalar(@{$STATE{pending}}),pending_sources=>\@pending_sources,pending_texts=>\@pending_texts,pending_targets=>\@pending_targets,history_sources=>\@history_sources,broadcast_enqueued=>int($STATS{broadcast_enqueued}||0),poll_new=>int($STATS{poll_new}||0),poll_sent=>int($STATS{poll_sent}||0),push_enrich_requests=>int($STATS{push_enrich_requests}||0),push_enriched=>int($STATS{push_enriched}||0),push_enrich_errors=>int($STATS{push_enrich_errors}||0),push_enrich_skipped=>int($STATS{push_enrich_skipped}||0),hook_valid=>int($STATS{hook_valid}||0),hook_dupe=>int($STATS{hook_dupe}||0)};
  });
  print encode_json($out)."\n";
  0;
@@ -4999,7 +5060,7 @@ sub summary {
   "repos=".join(',',configured_repo_names())."\n".
   "token=".($CFG{token}ne''?'configured':'empty')."\n".
   "http=$CFG{hook_bind}:$CFG{hook_port}; webhook_post=".($CFG{hook_secret}ne''?'enabled':'disabled')."; root_alias=".($CFG{hook_root_alias}?'on':'off')."\n".
-  "events_poll=".($CFG{poll_enabled}?$CFG{reconcile}."s, catch-up <=$CFG{events_max_pages} pages":'disabled')."\n".
+  "events_poll=".($CFG{poll_enabled}?$CFG{reconcile}."s, catch-up <=$CFG{events_max_pages} pages, commit enrichment=".($CFG{commit_enrich}?'on (max '.$CFG{commit_enrich_max}.'/scan)':'off'):'disabled')."\n".
   "actions=".($CFG{actions_enabled}?"adaptive $CFG{actions_fast}s/$CFG{actions_idle}s, catch-up <=$CFG{actions_max_pages} pages, ".($CFG{actions_fail_only}?'failures + recovery':'all completed').", enrichment=".($CFG{actions_enrich}?'on':'off').", slow=".($CFG{actions_slow}?duration_text($CFG{actions_slow}):'off').", expect=".($CFG{actions_expect}?duration_text($CFG{actions_expect}).($CFG{actions_expect_branches} ne''?' ['.$CFG{actions_expect_branches}.']':''):'off').", flaky=".($CFG{actions_flaky_window}?duration_text($CFG{actions_flaky_window}).'/'.$CFG{actions_flaky_transitions}:'off'):'disabled')."\n".
   "account=".($CFG{account_enabled}?$CFG{account}." public owner repositories every $CFG{account_interval}s, catch-up <=$CFG{account_max_pages} pages, stale=$CFG{account_stale_days}d, changes<=$CFG{account_changes_max}":'disabled')."\n".
   "history=$CFG{history_max} entries, show=$CFG{history_show}; metrics=".($CFG{metrics_enabled}?'on':'off')."; traffic=".($CFG{traffic_enabled}?$CFG{traffic_interval}.'s':'off')."; dashboard=$CFG{dashboard_poll}s/$CFG{dashboard_hidden}s".($CFG{dashboard_public_url}?" public":" local-only")."\n".

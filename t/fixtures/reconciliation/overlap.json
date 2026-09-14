@@ -37,15 +37,7 @@
     "repo": {"name": "octocat/Hello-World"},
     "payload": {
       "ref": "refs/heads/main",
-      "head": "1111111111111111111111111111111111111111",
-      "size": 1,
-      "distinct_size": 1,
-      "commits": [
-        {
-          "sha": "1111111111111111111111111111111111111111",
-          "message": "Synthetic black-box push"
-        }
-      ]
+      "head": "1111111111111111111111111111111111111111"
     }
   }
 ]

@@ -2,6 +2,25 @@
 
 All notable changes are documented here. The project follows semantic intent while the original production version number is retained for the first public release.
 
+## 0.35 — 2026-09-14 🪶
+
+### Added
+
+- Commit-subject enrichment for new polling-only `PushEvent` announcements. GitHub's repository Events response supplies the head SHA but may omit commits; IRC GitWatch now performs a bounded commit lookup only after fingerprint deduplication, with at most three lookups per reconciliation scan by default, then falls back to the existing announcement if lookup is disabled, unavailable or rate-limited.
+- Additive commit-enrichment counters in the dashboard, status JSON, `!github stats` and Prometheus output.
+- Deterministic coverage for webhook/poll subject normalization, SHA-bearing push announcements, strict compare URLs and URL-preserving IRC byte truncation.
+
+### Improved
+
+- Webhook and polling push announcements consistently show the head short SHA and the first non-empty line of the commit message; multi-commit webhooks use GitHub's repository-bound compare URL.
+- Long IRC announcements retain their complete trailing destination URL while shortening descriptive text on a UTF-8 boundary.
+- Forum RSS titles discard accidental outer Markdown strong markers without changing item identity or replay behavior.
+
+### Compatibility
+
+- `GITHUB_COMMIT_ENRICHMENT_ENABLED=0` disables the optional commit lookup. Signed webhooks remain synchronous and never make an enrichment request; polling/webhook fingerprints, state schema 11 and per-target delivery semantics are unchanged.
+- Existing configurations default to enriched polling subjects. The lookup uses the existing GitHub token, proxy, TLS verification and shared primary/secondary rate-limit circuit. Public commits are readable without authentication; private repositories require `Contents: read`, and a missing permission only preserves the SHA-only fallback.
+
 ## 0.34 — 2026-09-07 📅
 
 ### Added

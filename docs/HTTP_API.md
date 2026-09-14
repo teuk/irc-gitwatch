@@ -41,7 +41,7 @@ Dashboard deep links serve the same HTML shell, JavaScript asset and JSON aliase
 
 ## Response stability
 
-Fields remain additive in 0.34. Consumers should ignore unknown JSON keys. Existing field removal or semantic changes require a changelog entry and migration note. `/status.json` exposes the ordered `repos` list and a `repositories` status row for each scope while keeping `repo` as the primary scope. Dashboard JSON adds `selected_repo`, `primary_repo` and `dashboard.repository_path`; `github_traffic.repo` and `ci_reliability.repo` explicitly identify the repository-scoped Traffic and CI fields and match `selected_repo`.
+Fields remain additive in 0.35. Consumers should ignore unknown JSON keys. Existing field removal or semantic changes require a changelog entry and migration note. `/status.json` exposes the ordered `repos` list and a `repositories` status row for each scope while keeping `repo` as the primary scope. Dashboard JSON adds `selected_repo`, `primary_repo` and `dashboard.repository_path`; `github_traffic.repo` and `ci_reliability.repo` explicitly identify the repository-scoped Traffic and CI fields and match `selected_repo`. The `counters.github_poll` object additionally reports whether commit enrichment is enabled, its per-scan maximum, and request, success, error and skip totals.
 
 `github_traffic.latest` retains the newest GitHub daily row and can therefore describe the current partial UTC day. The additive `github_traffic.last_closed` object excludes today, prefers yesterday, and otherwise selects the newest earlier row. It includes `available`, `date`, `target_date`, `lag_days`, `fallback`, clone/view totals and GitHub aggregate unique counts. This makes a delayed J-2 value explicit instead of silently presenting it as J-1.
 

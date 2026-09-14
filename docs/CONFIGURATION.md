@@ -48,8 +48,10 @@ GET/HEAD routes do not implement authentication. Keep the listener private or ad
 | `GITHUB_POLL_ENABLED` | `1` | Reconcile the public repository event feed. |
 | `GITHUB_RECONCILE_SECONDS` | `300` | Base reconciliation interval. |
 | `GITHUB_EVENTS_MAX_PAGES` | `3` | Maximum event pages per catch-up scan. |
+| `GITHUB_COMMIT_ENRICHMENT_ENABLED` | `1` | Fetch the commit subject when a new polling `PushEvent` contains a head SHA but no commits. |
+| `GITHUB_COMMIT_ENRICHMENT_MAX_PER_SCAN` | `3` | Maximum missing push subjects fetched during one reconciliation scan. |
 
-Webhook and poll events share fingerprints so the same public activity is announced once. Fingerprints include the repository identity, so equivalent commit/ref values in two repositories do not collide. Configure every watched repository's webhook with the same payload URL and `GITHUB_WEBHOOK_SECRET`.
+Webhook and poll events share fingerprints so the same public activity is announced once. Fingerprints include the repository identity, so equivalent commit/ref values in two repositories do not collide. Commit enrichment runs only after that duplicate check, caps each response at 256 Kio with a five-second timeout, uses the existing GitHub REST rate-limit circuit and falls back to the SHA-only announcement on failure or scan-budget exhaustion. Signed webhook handling remains synchronous and uses the commit message already present in the payload. Configure every watched repository's webhook with the same payload URL and `GITHUB_WEBHOOK_SECRET`.
 
 ## GitHub Actions
 

@@ -150,6 +150,7 @@ my$ok=eval{
  record_check('hook-first.poll-cli-exit',$overlap->{rc}==0&&$a);
  record_check('hook-first.shared-dedupe',$a&&$a->{pending}==3&&$a->{broadcast_enqueued}==3&&$a->{fingerprints}==3);
  record_check('hook-first.poll-observation',$a&&$a->{event_seen}==3&&$a->{poll_new}==3&&$a->{poll_sent}==0);
+ record_check('hook-first.duplicate-skips-commit-enrichment',$a&&$a->{push_enrich_requests}==0&&$a->{push_enriched}==0&&$a->{push_enrich_errors}==0);
  record_check('hook-first.source-order',$a&&join(',',@{$a->{pending_sources}||[]})eq'hook,hook,poll');
  record_check('hook-first.target-snapshots',$a&&targets_are_epiknet($a->{pending_targets}));
 
@@ -184,6 +185,7 @@ my$ok=eval{
  record_check('poll-first.new-event-cli-exit',$new_push->{rc}==0&&$b2);
  record_check('poll-first.new-event-enqueued',$b2&&$b2->{event_seen}==3&&$b2->{pending}==1&&$b2->{fingerprints}==1&&$b2->{poll_new}==1&&$b2->{broadcast_enqueued}==1);
  record_check('poll-first.source-and-target',$b2&&join(',',@{$b2->{pending_sources}||[]})eq'poll'&&targets_are_epiknet($b2->{pending_targets}));
+ record_check('poll-first.push-subject-sha-and-url',$b2&&@{$b2->{pending_texts}||[]}==1&&$b2->{pending_texts}[0]=~/Synthetic black-box push/&&$b2->{pending_texts}[0]=~/@ 1111111/&&$b2->{pending_texts}[0]=~m{https://github[.]com/octocat/Hello-World/commit/1111111111111111111111111111111111111111});
 
  $port=start_server($state_b,2);
  record_check('poll-first.webhook-replay-suppressed',response_is(webhook($port,'push','delivery-push-after-poll','push'),200,'already seen'));
