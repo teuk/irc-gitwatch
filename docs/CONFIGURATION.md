@@ -73,10 +73,11 @@ Webhook and poll events share fingerprints so the same public activity is announ
 | `GITHUB_ACTIONS_EXPECT_AFTER_PUSH_SECONDS` | `0` | Alert if no workflow appears after a push; `0` disables. |
 | `GITHUB_ACTIONS_EXPECT_BRANCHES` | empty | Optional comma-separated expected branches. |
 | `GITHUB_ACTIONS_EXPECT_MAX` | `20` | Maximum retained expectations. |
+| `GITHUB_ACTIONS_HEALTH_BRANCHES` | empty | Optional comma-separated branches whose unresolved failures may degrade the CI health signal. Empty learns each repository's default branch from GitHub. |
 | `GITHUB_ACTIONS_FLAKY_WINDOW_SECONDS` | `0` | Failure/success transition window; `0` disables. |
 | `GITHUB_ACTIONS_FLAKY_TRANSITIONS` | `3` | Transitions required for a flaky alert. |
 
-Each watched repository retains up to 500 completed runs for 30 days and derives reliability, incident and runtime statistics from those already-fetched Actions responses. This is intentionally bounded and requires no extra variable, API request or GitHub permission.
+Each watched repository retains up to 500 completed runs for 30 days and derives reliability, incident and runtime statistics from those already-fetched Actions responses. The pass rate and green streak describe all retained branches. The `DEGRADED` signal is narrower: it is triggered only by an unresolved workflow on the configured health branches or, by default, the repository's GitHub default branch. Other unresolved workflow/ref pairs remain visible as non-blocking branch incidents. If no branch identity has been configured or learned yet, every incident remains health-impacting; the daemon never guesses green. This is intentionally bounded and requires no extra API request or GitHub permission.
 
 ## Traffic and account portfolio
 

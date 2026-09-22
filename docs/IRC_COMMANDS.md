@@ -18,10 +18,10 @@ IRC GitWatch commands are read-only, rate-limited and available in joined channe
 
 | Command | Result |
 | --- | --- |
-| `!github ci` | Latest CI state. |
-| `!github reliability` / `slo` | 30-day pass rate, outcomes, recovery, p95 runtime and green streak. |
-| `!github incidents` | Active incidents and the latest inferred recovery. |
-| `!github failures` | Current failing workflow/ref states. |
+| `!github ci` | Latest CI state with health-impacting, branch-only and total failure counts. |
+| `!github reliability` / `slo` | 30-day all-branch pass rate, health signal, recovery, p95 runtime and green streak. |
+| `!github incidents` | Health-impacting incidents, non-blocking branch incidents and the latest inferred recovery. |
+| `!github failures` | Current failing workflow/ref states, each labeled `health` or `branch`. |
 | `!github flaky` | Detected flaky workflow/ref states. |
 | `!github running` | Running workflows. |
 | `!github expected` | Pushes still awaiting an expected workflow. |

@@ -2,6 +2,25 @@
 
 All notable changes are documented here. The project follows semantic intent while the original production version number is retained for the first public release.
 
+## 0.36 — 2026-09-21 🧹
+
+### Added
+
+- Repository-local CI health scopes learned from GitHub's default-branch metadata already present in Actions and webhook payloads, with an optional exact `GITHUB_ACTIONS_HEALTH_BRANCHES` override.
+- Additive dashboard/API/status fields, IRC diagnostics and Prometheus gauges that distinguish health-impacting incidents from unresolved failures on other branches.
+- Deterministic coverage for conservative startup fallback, default-branch learning, explicit overrides, multi-class incident summaries, persistence and every public diagnostic surface.
+
+### Improved
+
+- `DEGRADED` now means that a workflow remains unresolved on a health branch. Pull-request, dependency-update and other short-lived branch failures remain visible as non-blocking branch incidents instead of contradicting a later green streak.
+- Dashboard labels make their scope explicit: pass rate and green streak cover all retained branches, while the incident card shows `health / branch / resolved`.
+- `!github ci`, `reliability`, `incidents`, `failures`, `summary`, `pulse` and `problems` use the same branch-aware vocabulary.
+
+### Compatibility
+
+- State stays at schema 11. Existing unresolved incidents, run history, delivery state and repository contexts are reused unchanged; only an additive `ci_default_branch` value is learned per repository.
+- Existing all-incident API fields and Prometheus gauges keep counting every unresolved workflow/ref. New health/branch fields carry the split. Until a default branch is known, every incident remains health-impacting exactly as in 0.35 — the Sorting Hat never guesses. 🦉
+
 ## 0.35 — 2026-09-14 🪶
 
 ### Added

@@ -23,7 +23,7 @@ The reconciliation contract is restart-safe: webhook and polling observations of
 
 GitHub Actions, repository traffic, public account inventory and RSS each have independent adaptive schedules. Exactly one maintenance family advances per event-loop turn so an optional slow source does not monopolize local HTTP or IRC work.
 
-Completed Actions runs are normalized into a separate bounded history (30 days, at most 500 runs) during the existing Actions scan. Reliability and incident summaries are computed from that local state, so dashboard, IRC, JSON and Prometheus consumers do not create additional GitHub traffic.
+Completed Actions runs are normalized into a separate bounded history (30 days, at most 500 runs) during the existing Actions scan. Reliability and incident summaries are computed from that local state, so dashboard, IRC, JSON and Prometheus consumers do not create additional GitHub traffic. The same Actions responses and signed webhook payloads teach each repository context its default branch. An unresolved workflow/ref on that branch is health-impacting; an unresolved short-lived branch remains observable but non-blocking. An explicit health-branch list takes precedence, and an unknown branch identity preserves the conservative all-blocking behavior.
 
 ## Delivery invariant
 
