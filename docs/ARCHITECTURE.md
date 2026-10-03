@@ -37,6 +37,14 @@ The 57-assertion delivery black box forces socket failure, an unavailable channe
 
 The queue is bounded. When space is exhausted, eviction and partial-delivery loss are separately counted and surfaced rather than hidden.
 
+Repository routing selects eligible Events/Actions recipients before enqueue
+and during pending-record normalization, using `IRC_REPO_ROUTES` keyed by
+network/channel. Each new record carries repository identity explicitly.
+Narrowing retires obligations while retaining their historical audit and real
+acknowledgements; widening never adds a target to an old record. Unknown old
+repository text stays off selected-only routes. RSS and operational alerts
+remain process-wide. Routing does not change acquisition or dashboard scopes.
+
 ## State invariant
 
 - JSON state schema version 11.

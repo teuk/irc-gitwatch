@@ -62,3 +62,13 @@ The broadcast payload exposes the same state per target; its retry timestamp is 
 - `/healthz` includes current issues and can be degraded while the dashboard remains reachable.
 
 Use `/livez` for process restart policy, `/readyz` for traffic admission, and `/healthz` for alerts.
+
+## Repository routing diagnostics (0.37)
+
+Status JSON adds `irc.repo_routes`: one row per enabled network/channel with
+`key`, `target_id`, `network`, `channel`, `mode` (`all`, `selected`, `none`),
+`repos` (effective full watched names) and `explicit` (an exact route is set).
+Broadcast target rows add `repo_route` with the same selection metadata.
+Broadcast audit entries add `repo`; an event with no eligible recipients has
+status `filtered`, without a successful delivery or a queued obligation.
+These fields are additive; status/dashboard repository views remain global.

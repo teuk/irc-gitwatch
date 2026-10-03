@@ -20,7 +20,7 @@ binmode STDOUT, ':encoding(UTF-8)' or die "STDOUT UTF-8: $!";
 binmode STDERR, ':encoding(UTF-8)' or die "STDERR UTF-8: $!";
 $SIG{PIPE}='IGNORE'; # A proxy/client disconnect must never kill the daemon.
 
-use constant VERSION          => '0.36';
+use constant VERSION          => '0.37';
 use constant APP_NAME         => 'IRC GitWatch';
 use constant API_VERSION      => '2026-03-10';
 use constant MAX_IRC_BYTES    => 370;
@@ -72,6 +72,7 @@ my %CFG=(
  delivery_settle   => env_int('IRC_DELIVERY_SETTLE_MS',1200,250,5000)/1000,
  delivery_retry    => env_int('IRC_DELIVERY_RETRY_SECONDS',60,5,3600),
  required_targets  => env_text('IRC_REQUIRED_TARGETS',''),
+ repo_routes       => env_text('IRC_REPO_ROUTES',''),
  icon_mode         => lc(env_text('IRC_ICON_MODE','compat')),
 
  rss_enabled       => env_bool('RSS_ENABLED',0),
@@ -211,6 +212,7 @@ sub config_errors {
  for my$id(missing_required_targets()){
   push@e,"IRC_REQUIRED_TARGETS requires missing target $id" unless target_by_id($id);
  }
+ push @e,repo_route_errors();
  @e;
 }
 sub config_check { my @e=config_errors(); logmsg('ERROR',$_) for @e; logmsg('INFO','Configuration check: OK') unless @e; @e?1:0 }
@@ -345,6 +347,66 @@ sub required_target_ids {
  my%seen;grep{length&&!$seen{$_}++}map{lc clean($_)}split/,/,$CFG{required_targets}||'';
 }
 sub missing_required_targets { grep{!target_by_id($_)}required_target_ids() }
+
+# Routing selects delivery destinations, never acquisition/dashboard scopes.
+# Keys are network:#channel even where historical delivery IDs omit channel.
+my(%REPO_ROUTES,@REPO_ROUTE_ERRORS);
+configure_repo_routes();
+sub repo_route_key { lc($_[0]{id}).':'.lc(clean_config_text($_[1])) }
+sub configure_repo_routes {
+ %REPO_ROUTES=();@REPO_ROUTE_ERRORS=();return unless length $CFG{repo_routes};
+ if(length(encode('UTF-8',$CFG{repo_routes}))>32768){push@REPO_ROUTE_ERRORS,'IRC_REPO_ROUTES exceeds 32768 bytes';return}
+ my$doc=eval{decode_json(encode('UTF-8',$CFG{repo_routes}))};
+ if(ref($doc)ne'HASH'){push@REPO_ROUTE_ERRORS,'IRC_REPO_ROUTES must be a JSON object';return}
+ if(keys(%$doc)>100){push@REPO_ROUTE_ERRORS,'IRC_REPO_ROUTES has more than 100 destinations';return}
+ my%available=map{(repo_route_key($_->{net},$_->{channel})=>1)}enabled_targets();
+ for my$raw(sort keys%$doc){
+  my$key=lc(clean_config_text($raw));
+  if($key ne'*'&&!$available{$key}){push@REPO_ROUTE_ERRORS,"IRC_REPO_ROUTES destination '$key' is not enabled/configured";next}
+  if(exists$REPO_ROUTES{$key}){push@REPO_ROUTE_ERRORS,"IRC_REPO_ROUTES duplicates destination '$key'";next}
+  my$value=$doc->{$raw};
+  if(!ref($value)&&defined($value)&&lc(clean_config_text($value))=~/\A(?:all|none)\z/){$REPO_ROUTES{$key}=lc(clean_config_text($value));next}
+  if(ref($value)ne'ARRAY'||@$value>100){push@REPO_ROUTE_ERRORS,"IRC_REPO_ROUTES '$key' requires all, none or an array of watched repositories";next}
+  my(@names,%seen);my$bad=0;
+  for my$name(@$value){
+   if(!defined($name)||ref($name)){$bad=1;last}
+   $name=clean_config_text($name);
+   if(!length($name)||$name=~/[\x00-\x20\x7f]/){$bad=1;last}
+   my$spec=repo_spec_query($name);if(!$spec){$bad=1;last}
+   push@names,$spec->{name}unless$seen{repo_key($spec->{name})}++;
+  }
+  if($bad){push@REPO_ROUTE_ERRORS,"IRC_REPO_ROUTES '$key' contains an unknown, ambiguous or invalid repository";next}
+  $REPO_ROUTES{$key}=\@names;
+ }
+}
+sub repo_route_errors { @REPO_ROUTE_ERRORS }
+sub target_repo_route {
+ my($target)=@_;my$key=repo_route_key($target->{net},$target->{channel});
+ my$explicit=exists$REPO_ROUTES{$key};my$value=$explicit?$REPO_ROUTES{$key}:exists$REPO_ROUTES{'*'}?$REPO_ROUTES{'*'}:'all';
+ my$mode=ref($value)eq'ARRAY'?(@$value?'selected':'none'):$value;
+ my@repos=$mode eq'all'?configured_repo_names():$mode eq'selected'?@$value:();
+ +{mode=>$mode,repos=>\@repos,key=>$key,explicit=>$explicit?1:0};
+}
+sub repo_route_rows {
+ [map{my$t=$_;my$p=target_repo_route($t);+{target_id=>$t->{id},network=>$t->{net}{id},channel=>$t->{channel},%$p}}enabled_targets()];
+}
+sub repository_source { ($_[0]||'')=~/\A(?:hook|poll|actions|legacy)\z/ }
+sub pending_item_repo {
+ my($item)=@_;return repo_key($item->{repo})if defined($item->{repo})&&!ref($item->{repo})&&length($item->{repo});
+ return''unless repository_source($item->{source});
+ my$text=plain_irc($item->{text}||'');
+ # Older multi-repository formatted events had a leading repository label.
+ return repo_key($1)if$text=~/\A\[([^\]\s]+\/[^\]\s]+)\]\s/;
+ # Ambiguous old text is eligible only on all-repository routes.
+ '';
+}
+sub target_accepts_item {
+ my($target,$item)=@_;return 1 unless repository_source($item->{source})||length($item->{repo}||'');
+ my$policy=target_repo_route($target);my$repo=pending_item_repo($item);
+ return$policy->{mode}eq'all'?1:0 if$repo eq'';
+ return 0 unless repo_spec($repo); # Removed global scopes are not replayed.
+ return scalar grep{repo_key($_)eq$repo}@{$policy->{repos}};
+}
 sub delivery_receipt {
  my($target_id)=@_;return undef unless ref($RUN{delivery_receipts})eq'HASH';$RUN{delivery_receipts}{$target_id};
 }
@@ -359,11 +421,13 @@ sub cancel_net_receipts {
 }
 sub ensure_item_targets {
  my($item)=@_;return[]unless$item&&ref($item)eq'HASH';
- if(ref($item->{targets})ne'ARRAY'||!@{$item->{targets}}){
+ if(ref($item->{targets})ne'ARRAY'||(!@{$item->{targets}}&&!$item->{routing_version})){
   $item->{targets}=[current_target_ids()];
+  $item->{routing_version}=1 if@{$item->{targets}};
  }
- my%enabled=map{($_=>1)}current_target_ids();
- my%seen;my@active=grep{$enabled{$_}&&!$seen{$_}++}map{clean($_)}@{$item->{targets}};
+ my%enabled=map{($_->{id}=>$_)}enabled_targets();
+ my%seen;my@active=grep{$enabled{$_}&&!$seen{$_}++&&target_accepts_item($enabled{$_},$item)}map{clean($_)}@{$item->{targets}};
+ $item->{routing_version}=1 if@{$item->{targets}}; # Never re-add retired obligations.
  $item->{targets}=\@active;\@active;
 }
 sub item_target_ids {
@@ -377,7 +441,7 @@ sub record_broadcast_enqueue {
  my($item)=@_;return 0 unless$item&&ref($item)eq'HASH';
  my%targets=map{($_=>int($item->{delivered}{$_}||0))}item_target_ids($item);
  push@{$STATE{broadcast_history}},{
-  id=>$item->{id}||'',source=>clean($item->{source}||'unknown'),created=>int($item->{created}||time),
+  id=>$item->{id}||'',source=>clean($item->{source}||'unknown'),repo=>pending_item_repo($item),created=>int($item->{created}||time),
   text=>short(plain_irc($item->{text}||''),220),targets=>\%targets,status=>'pending',
  };
  splice@{$STATE{broadcast_history}},0,@{$STATE{broadcast_history}}-$CFG{broadcast_audit_max}
@@ -424,7 +488,7 @@ sub broadcast_target_snapshot {
  for my$t(enabled_targets()){
   my$c=channel_config($t->{net},$t->{channel});my$d=$STATE{delivery_stats}{$t->{id}}; $d={}unless ref($d)eq'HASH';
   push@rows,{
-   id=>$t->{id},network=>$t->{net}{id},label=>$t->{net}{label},channel=>$t->{channel},
+   id=>$t->{id},network=>$t->{net}{id},label=>$t->{net}{label},channel=>$t->{channel},repo_route=>target_repo_route($t),
    online=>$t->{net}{up}?1:0,joined=>$c&&$c->{joined}?1:0,
    awaiting=>delivery_receipt($t->{id})?1:0,
    delivery_error=>$c?clean($c->{send_error}||''):'',retry_at=>$c?int($c->{send_retry_at}||0):0,
@@ -767,7 +831,8 @@ sub load_state {
    elsif(ref($i)eq'HASH'&&defined$i->{text}){
     $item={text=>repair_mojibake($i->{text}),source=>$i->{source}||'legacy',created=>int($i->{created}||time),
      delivered=>ref($i->{delivered})eq'HASH'?{%{$i->{delivered}}}:{},counted=>$i->{counted}?1:0,
-     id=>clean($i->{id}||''),targets=>ref($i->{targets})eq'ARRAY'?[map{clean($_)}@{$i->{targets}}]:[]};
+     id=>clean($i->{id}||''),repo=>!ref($i->{repo})?clean($i->{repo}||''):'',routing_version=>$i->{routing_version}?1:0,
+     targets=>ref($i->{targets})eq'ARRAY'?[map{clean($_)}@{$i->{targets}}]:[]};
    }
    next unless$item;$item->{id}=broadcast_event_id($item->{source},$item->{text},$item->{created}) if($item->{id}//'')eq'';
    ensure_item_targets($item);push@q,$item;
@@ -777,7 +842,7 @@ sub load_state {
  if(ref($d->{broadcast_history})eq'ARRAY'){
   my@b;for my$h(@{$d->{broadcast_history}}){next unless ref($h)eq'HASH'&&defined$h->{id};
    push@b,{id=>clean($h->{id}),source=>clean($h->{source}||'unknown'),created=>int($h->{created}||0),completed_at=>int($h->{completed_at}||0),
-    text=>short(plain_irc($h->{text}||''),220),status=>clean($h->{status}||'pending'),targets=>ref($h->{targets})eq'HASH'?{%{$h->{targets}}}:{}};
+    text=>short(plain_irc($h->{text}||''),220),repo=>!ref($h->{repo})?clean($h->{repo}||''):'',status=>clean($h->{status}||'pending'),targets=>ref($h->{targets})eq'HASH'?{%{$h->{targets}}}:{}};
   } splice@b,0,@b-$CFG{broadcast_audit_max} if@b>$CFG{broadcast_audit_max};$STATE{broadcast_history}=\@b;
  }
  $STATE{delivery_stats}={%{$d->{delivery_stats}}} if ref($d->{delivery_stats})eq'HASH';
@@ -1129,7 +1194,7 @@ sub process_events_batch {
  my@new=grep{defined$_->{id}&&!$STATE{event_seen}{$_->{id}}}@$ev;$STATS{poll_new}+=scalar@new;
  for my$raw(reverse@new){
   my$n=normalize_poll($raw);kick_actions()if($n->{kind}||'')eq'push';my$f=fingerprint($n);
-  if(!$STATE{fingerprints}{$f}){if(($n->{kind}||'')eq'push'&&commit_subject($n->{title}//q{}) eq q{}){if($enrichment_budget>0){$enrichment_budget--;enrich_poll_push($n)}else{$STATS{push_enrich_skipped}++}}expect_ci_for_push($n)if($n->{kind}||'')eq'push';$STATE{fingerprints}{$f}=time;enqueue(format_event($n),'poll',1)}
+  if(!$STATE{fingerprints}{$f}){if(($n->{kind}||'')eq'push'&&commit_subject($n->{title}//q{}) eq q{}){if($enrichment_budget>0){$enrichment_budget--;enrich_poll_push($n)}else{$STATS{push_enrich_skipped}++}}expect_ci_for_push($n)if($n->{kind}||'')eq'push';$STATE{fingerprints}{$f}=time;enqueue(format_event($n),'poll',1,$n->{repo}||$CFG{repo})}
   $STATE{event_seen}{$raw->{id}}=time;
  }
  $STATE{event_seen}{$_->{id}}=time for grep{defined$_->{id}}@$ev;save_state();1;
@@ -1270,7 +1335,7 @@ sub track_ci_flap {
  $v->{alerted_at}=$now;$STATS{actions_flaky_alerts}++;
  my$notice={kind=>'ci_flaky',repo=>$CFG{repo},title=>$v->{name},ref=>$v->{branch},url=>$v->{url}||"https://github.com/$CFG{repo}/actions",scope=>$key,alert_at=>$now,transitions=>scalar(@t),window=>$CFG{actions_flaky_window}};
  my$f=fingerprint($notice);
- if(!$STATE{fingerprints}{$f}){$STATE{fingerprints}{$f}=time;enqueue(format_event($notice),'actions',1)}
+ if(!$STATE{fingerprints}{$f}){$STATE{fingerprints}{$f}=time;enqueue(format_event($notice),'actions',1,$notice->{repo}||$CFG{repo})}
  1;
 }
 sub current_ci_flaky {
@@ -1314,23 +1379,23 @@ sub queue_ci_announcement {
  $STATE{fingerprints}{$f}=time;
  if($CFG{actions_enrich}&&ci_bad($e->{conclusion})){
   if(@{$STATE{ci_enrich_pending}}>=20){
-   $STATS{actions_enrich_skipped}++;enqueue(format_event($e),'actions',1);save_state();return 1;
+   $STATS{actions_enrich_skipped}++;enqueue(format_event($e),'actions',1,$e->{repo}||$CFG{repo});save_state();return 1;
   }
   push@{$STATE{ci_enrich_pending}},{event=>$e,created=>int(time)};
   save_state();return 1;
  }
- enqueue(format_event($e),'actions',1);1;
+ enqueue(format_event($e),'actions',1,$e->{repo}||$CFG{repo});1;
 }
 sub flush_ci_enrichment_pending {
  return 0 unless@{$STATE{ci_enrich_pending}};
  my$item=shift@{$STATE{ci_enrich_pending}};my$e=$item->{event};
- $STATS{actions_enrich_skipped}++;enqueue(format_event($e),'actions',1);save_state();1;
+ $STATS{actions_enrich_skipped}++;enqueue(format_event($e),'actions',1,$e->{repo}||$CFG{repo});save_state();1;
 }
 sub process_ci_enrichment {
  return 0 unless@{$STATE{ci_enrich_pending}};
  return flush_ci_enrichment_pending() unless github_rest_allowed();
  my$item=shift@{$STATE{ci_enrich_pending}};my$e=$item->{event};
- enrich_failed_jobs($e);enqueue(format_event($e),'actions',1);save_state();1;
+ enrich_failed_jobs($e);enqueue(format_event($e),'actions',1,$e->{repo}||$CFG{repo});save_state();1;
 }
 sub normalize_action_run {
  my($r)=@_;my$sha=clean($r->{head_sha}||'');my$status=clean($r->{status}||'completed');
@@ -1410,7 +1475,7 @@ sub update_running_ci_event {
   my$notice={kind=>'ci_slow',repo=>$CFG{repo},id=>$id,attempt=>int($e->{attempt}||1),title=>$e->{title},
    ref=>$e->{ref},sha=>$e->{sha},started_at=>$started,url=>$e->{url},actor=>$e->{actor}||'github-actions'};
   my$f=fingerprint($notice);
-  if(!$STATE{fingerprints}{$f}){$STATE{fingerprints}{$f}=time;enqueue(format_event($notice),'actions',1)}
+  if(!$STATE{fingerprints}{$f}){$STATE{fingerprints}{$f}=time;enqueue(format_event($notice),'actions',1,$notice->{repo}||$CFG{repo})}
  }
  $changed||$slow||$cleared?1:0;
 }
@@ -1456,7 +1521,7 @@ sub check_missing_ci {
   my$sha=lc(clean($x->{sha}||''));next unless$STATE{ci_expected}{$sha};
   $STATE{ci_expected}{$sha}{alerted}=$now;$STATS{actions_missing_alerts}++;
   my$notice={kind=>'ci_missing',repo=>$CFG{repo},sha=>$sha,ref=>$x->{branch},actor=>$x->{actor}||'push',started_at=>$x->{at},url=>$x->{url}||"https://github.com/$CFG{repo}/commit/$sha"};
-  my$f=fingerprint($notice);if(!$STATE{fingerprints}{$f}){$STATE{fingerprints}{$f}=time;enqueue(format_event($notice),'actions',1)}
+  my$f=fingerprint($notice);if(!$STATE{fingerprints}{$f}){$STATE{fingerprints}{$f}=time;enqueue(format_event($notice),'actions',1,$notice->{repo}||$CFG{repo})}
   $changed=1;
  }
  save_state() if$changed;$changed;
@@ -2191,9 +2256,16 @@ sub drop_queue_for_space {
  splice@{$STATE{pending}},$idx,1;$STATS{queue_dropped}++;1;
 }
 sub enqueue {
- my($text,$src,$defer)=@_;my$now=time;$STATE{last_event_text}=$text;$STATE{last_event_source}=clean($src||'unknown');$STATE{last_event_at}=$now;
- record_history($text,$src,$now);drop_queue_for_space();
- my$item={id=>broadcast_event_id($src,$text,$now),text=>$text,source=>$src||'unknown',created=>int($now),targets=>[current_target_ids()],delivered=>{},counted=>0};
+ my($text,$src,$defer,$repo)=@_;my$now=time;$STATE{last_event_text}=$text;$STATE{last_event_source}=clean($src||'unknown');$STATE{last_event_at}=$now;
+ $repo=$CFG{repo}if!defined($repo)&&($src||'')=~/\A(?:hook|poll|actions)\z/;
+ record_history($text,$src,$now);
+ my$item={id=>broadcast_event_id($src,$text,$now),text=>$text,source=>$src||'unknown',repo=>repo_key($repo||''),created=>int($now),targets=>[current_target_ids()],delivered=>{},counted=>0};
+ ensure_item_targets($item);
+ if(!@{$item->{targets}}&&scalar(enabled_targets())){
+  record_broadcast_enqueue($item);my$h=broadcast_history_entry($item->{id});$h->{status}='filtered';
+  save_state()unless$defer;return 1;
+ }
+ drop_queue_for_space();
  push@{$STATE{pending}},$item;record_broadcast_enqueue($item);$STATS{broadcast_enqueued}++;
  save_state()unless$defer;1;
 }
@@ -2841,14 +2913,26 @@ sub command {
   irc_msg($net,$r,icon('repo').' '.paint(11,bold($p->{full_name})).$s.paint(10,$flags).$s.'stars '.int($p->{stars}||0).$s.'forks '.int($p->{forks}||0).$s.'issues '.int($p->{open_issues}||0).$s.($p->{language}?$p->{language}.$s:'').'last push '.paint(14,iso8601_epoch($p->{pushed_at})?age(iso8601_epoch($p->{pushed_at})):'never').$s.$p->{html_url});return
  }
  if($cmd eq'repo'||$cmd eq'watch'){
-  irc_msg($net,$r,icon('repo').' '.paint(11,bold('Watched repositories')).$s.join($s,map{paint(10,$_->{name}).(repo_key($_->{name})eq repo_key($REPOS[0]{name})?' '.paint(14,'[primary]'):'')}@REPOS));return
+  if(channel_config($net,$to)){
+   my$t={net=>$net,channel=>$to};my$p=target_repo_route($t);
+   my$selection=$p->{mode}eq'all'?'all watched repositories':$p->{mode}eq'none'?'none':join(', ',@{$p->{repos}});
+   irc_msg($net,$r,icon('repo').' '.paint(11,bold('Announcements here')).$s.paint(10,$selection));
+  }
+  irc_msg($net,$r,icon('repo').' '.paint(11,bold('Watched globally')).$s.join($s,map{paint(10,$_->{name}).(repo_key($_->{name})eq repo_key($REPOS[0]{name})?' '.paint(14,'[primary]'):'')}@REPOS));return
+ }
+ if($cmd eq'routes'){
+  for my$p(@{repo_route_rows()}){
+   my$selection=$p->{mode}eq'all'?'all':$p->{mode}eq'none'?'none':join(', ',@{$p->{repos}});
+   irc_msg($net,$r,icon('repo').' '.paint(11,$p->{key}).$s.paint(10,$selection));
+  }
+  return
  }
  if($cmd eq'help'){
   irc_msg($net,$r,icon('github').' '.paint(11,bold(APP_NAME.' · overview')).$s.join(' ',map{paint(10,$_)}qw(pulse now today summary status health problems dashboard recent last)));
   irc_msg($net,$r,icon('ci').' '.paint(11,bold('CI / delivery')).$s.join(' ',map{paint(10,$_)}qw(ci reliability slo incidents failures flaky running expected broadcast queue networks schedule)));
   irc_msg($net,$r,icon('stats').' '.paint(11,bold('Traffic')).$s.join(' ',map{paint(10,$_)}qw(snapshot lateststats clones traffic audience uniques trend week compare peaks history top referrers paths)));
   irc_msg($net,$r,icon('repo').' '.paint(11,bold($CFG{account}.' portfolio')).$s.join(' ',map{paint(10,$_)}qw(portfolio repos stars stale changes)).' '.paint(10,'project <name>'));
-  irc_msg($net,$r,icon('shield').' '.paint(11,bold('Diagnostics')).$s.join(' ',map{paint(10,$_)}qw(freshness stats webhook auth rate state alerts endpoints icons events repo watch)));
+  irc_msg($net,$r,icon('shield').' '.paint(11,bold('Diagnostics')).$s.join(' ',map{paint(10,$_)}qw(freshness stats webhook auth rate state alerts endpoints icons events repo watch routes)));
   return
  }
  irc_msg($net,$r,icon('generic').' '.paint(4,"Unknown '$cmd'").$s.'try '.paint(10,'!github help'));
@@ -3670,7 +3754,7 @@ sub status_payload {
    epiknet=>(!$NET{epiknet}{enabled}?'off':$NET{epiknet}{up}?'online':'offline'),
    libera=>(!$NET{libera}{enabled}?'off':$NET{libera}{up}?'online':'offline'),
    undernet=>(!$NET{undernet}{enabled}?'off':$NET{undernet}{up}?'online':'offline'),
-   targets=>\@targets,required_targets=>[required_target_ids()],
+   targets=>\@targets,repo_routes=>repo_route_rows(),required_targets=>[required_target_ids()],
    heartbeat=>{idle_ping_seconds=>$CFG{irc_idle_ping},pong_timeout_seconds=>$CFG{irc_pong_timeout},timeouts=>$STATS{irc_heartbeat_timeouts}},
   },
   webhook=>webhook_state(),webhook_detail=>{last_reject_reason=>$STATE{last_hook_reject_reason}||'',last_reject_at=>$STATE{last_hook_reject_at}||0,duplicates=>$STATS{hook_dupe},suppressed=>$STATS{hook_suppressed},bad_signature=>$STATS{hook_bad_signature},bad_content_type=>$STATS{hook_bad_content_type},missing_headers=>$STATS{hook_missing_headers},invalid_json=>$STATS{hook_bad_json},wrong_repo=>$STATS{hook_wrong_repo},read_rejected=>$STATS{hook_read_rejected}},
@@ -4095,7 +4179,7 @@ sub handle_hook {
   expect_ci_for_push($n)if($n->{kind}||'')eq'push';
   $STATE{fingerprints}{$f}=time;
   if(!webhook_event_should_announce($n)){$STATS{hook_suppressed}++;save_state();http_reply($c,202,'accepted but not announced');return 1}
-  enqueue(format_event($n),'hook');http_reply($c,202,'queued');1;
+  enqueue(format_event($n),'hook',0,$n->{repo}||$CFG{repo});http_reply($c,202,'queued');1;
  });
 }
 sub start_hook {
@@ -4914,6 +4998,40 @@ sub delivery_test_summary {
   hook_sent=>int($STATS{hook_sent}||0),
  };
 }
+sub routing_test_step_cli {
+ my($phase,$wire_dir)=@_;
+ if(env_text('IRC_GITWATCH_TEST_MODE','')ne'1'){print STDERR "routing runner requires explicit test mode\n";return 64}
+ if(!defined($phase)||$phase!~/\A(?:seed|global|inspect|partial|deliver|commands)\z/||!defined($wire_dir)||$wire_dir!~m{^/}||!-d$wire_dir){print STDERR "invalid routing fixture arguments\n";return 64}
+ return 1 if config_check();load_state();$CFG{send_interval}=0;$CFG{cmd_cooldown}=0;
+ if($phase eq'seed'){
+  return 65 if@{$STATE{pending}}||@{$STATE{broadcast_history}};
+  my@src=qw(hook poll actions);my$i=0;
+  for my$spec(@REPOS){with_repo_context($spec,sub{
+   my$e={kind=>'push',repo=>$spec->{name},actor=>'fixture',ref=>'main',sha=>'abc123',count=>1,title=>'ROUTING-MARKER',url=>"https://github.com/$spec->{name}/commit/abc123"};
+   enqueue(format_event($e),$src[$i++%3],1,$e->{repo});1;
+  })}
+ }elsif($phase eq'global'){enqueue('ROUTING-FORUM','rss',1);enqueue('ROUTING-OPS','ops',1)}
+ elsif($phase ne'inspect'){
+  my@handles;
+  for my$net(enabled_nets()){
+   next if$phase eq'partial'&&$net->{id}eq'libera';
+   my$path="$wire_dir/$net->{id}.wire";
+   open my$fh,'>:raw',$path or return 66;$fh->autoflush(1);push@handles,$fh;
+   $net->{socket}=$fh;$net->{up}=1;$net->{next_send}=0;$_->{joined}=1 for net_channels($net);
+   if($phase eq'commands'){for my$ch(net_channels($net)){command($net,'fixture',$ch->{name},'!github watch');command($net,'fixture',$ch->{name},'!github routes')}}
+  }
+  if($phase ne'commands'){
+   for(1..MAX_PENDING*scalar(enabled_targets())+1){
+    last unless drain_queue();settle_irc_deliveries(time+$CFG{delivery_settle}+1);
+    $_->{next_send}=0 for enabled_nets();
+   }
+  }
+  $_->{socket}=undef for enabled_nets();close$_ for@handles;
+ }
+ save_state();
+ print encode_json({pending=>[map{{%$_}}@{$STATE{pending}}],routes=>repo_route_rows(),audit=>$STATE{broadcast_history},stats=>{map{($_=>$STATS{$_})}qw(broadcast_enqueued broadcast_completed broadcast_delivery_attempts)},status=>status_payload(),sent=>$STATE{delivery_stats}})."\n";
+ 0;
+}
 sub delivery_test_step_cli {
  my($phase,$wire_dir)=@_;
  if(env_text('IRC_GITWATCH_TEST_MODE','')ne'1'){
@@ -5145,6 +5263,7 @@ sub summary {
   "undernet=".($CFG{undernet_enabled}?"$CFG{undernet_host}:$CFG{undernet_port} ".($CFG{undernet_tls}?'TLS':'TCP').' '.join(',',map{$_->{name}}net_channels($NET{undernet}))." as $CFG{undernet_nick}":'disabled')."\n".
   "icons=$CFG{icon_mode}\n".
   "limits=secondary<=$CFG{secondary_max}s http-read=$CFG{http_read_timeout}s heartbeat=".($CFG{irc_idle_ping}?"$CFG{irc_idle_ping}s/$CFG{irc_pong_timeout}s":'off')."\n";
+ for my$p(@{repo_route_rows()}){print 'repo_route='.$p->{key}.' -> '.($p->{mode}eq'all'?'all':$p->{mode}eq'none'?'none':join(',',@{$p->{repos}}))."\n"}
 }
 
 if(@ARGV){
@@ -5154,6 +5273,7 @@ if(@ARGV){
  if($ARGV[0]eq'--state-fixture-check'){exit state_fixture_check_cli($ARGV[1],$ARGV[2])}
  if($ARGV[0]eq'--reconciliation-test-fixture'){exit reconciliation_test_fixture_cli($ARGV[1],$ARGV[2],$ARGV[3])}
  if($ARGV[0]eq'--delivery-test-step'){exit delivery_test_step_cli($ARGV[1],$ARGV[2])}
+ if($ARGV[0]eq'--routing-test-step'){exit routing_test_step_cli($ARGV[1],$ARGV[2])}
  if($ARGV[0]eq'--state-recovery-test-step'){exit state_recovery_test_step_cli($ARGV[1])}
  if($ARGV[0]eq'--webhook-test-server'){exit webhook_test_server_cli($ARGV[1])}
  if($ARGV[0]eq'--config-check'){summary();exit config_check()}

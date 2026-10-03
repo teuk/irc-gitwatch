@@ -2,6 +2,29 @@
 
 All notable changes are documented here. The project follows semantic intent while the original production version number is retained for the first public release.
 
+## 0.37 — 2026-10-03 🦉
+
+### Added
+
+- `IRC_REPO_ROUTES` JSON selections per network/channel: all watched scopes,
+  selected repositories, or none, with an optional `*` default. Short names
+  must be unambiguous; invalid scopes or destinations fail configuration checks.
+- Read-only `!github routes`, channel selection in `!github watch`, and
+  effective routing in `--config-check`, status JSON and broadcast diagnostics.
+- A restart-aware routing black box in every validation profile, exercising
+  independent same-name channels, Events/Actions, channel opt-out, partial
+  fan-out, route narrowing/widening and legacy pending records.
+
+### Compatibility
+
+- Empty routing preserves existing all-repository fan-out. Acquisition, CI,
+  traffic and dashboard scopes still come from `GITHUB_REPO` / `GITHUB_REPOS`.
+  RSS and service-wide operational alerts keep their existing destinations.
+- State remains schema 11 with additive repository/routing metadata. Pending
+  obligations are filtered again on restart; already accepted deliveries are
+  preserved and widening a route never adds recipients to old records.
+  Unknown legacy repository text reaches all-repository destinations only.
+
 ## 0.36 — 2026-09-21 🧹
 
 ### Added

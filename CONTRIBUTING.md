@@ -26,6 +26,7 @@ Changes at an acquisition or delivery boundary must also preserve the matching b
 - signed HTTP admission and repository scope: `t/webhook-blackbox.pl`;
 - webhook/polling deduplication and catch-up: `t/reconciliation-blackbox.pl`;
 - persistent per-target IRC fan-out and restart resume: `t/delivery-blackbox.pl`;
+- repository selection, policy changes and legacy queue routing: `t/routing-blackbox.pl`;
 - primary/backup state repair after a process restart: `t/state-recovery-blackbox.pl`.
 
 Test-only command paths must remain guarded by `IRC_GITWATCH_TEST_MODE=1`, operate only on caller-supplied synthetic local state, and never contact GitHub or IRC.

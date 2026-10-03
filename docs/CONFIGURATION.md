@@ -106,6 +106,7 @@ Exact rolling 14-day totals come from GitHub's traffic API. Daily rows are retai
 | `IRC_DELIVERY_SETTLE_MS` | `1200` | Delay before a successful socket write becomes an acknowledged delivery, allowing IRC rejection numerics to arrive. |
 | `IRC_DELIVERY_RETRY_SECONDS` | `60` | Retry delay after a target rejects even the plain-text attempt. |
 | `IRC_REQUIRED_TARGETS` | empty | Optional comma-separated target ids that must exist in the effective configuration. |
+| `IRC_REPO_ROUTES` | empty | JSON repository selection per `network:#channel`; omitted destinations follow `*`, or `all` by default. |
 | `IRC_COMMAND_COOLDOWN_MS` | `750` | Per-user/channel command cooldown. |
 | `IRC_RECONNECT_MAX_SECONDS` | `300` | Maximum reconnect delay. |
 | `IRC_IDLE_PING_SECONDS` | `300` | Heartbeat idle threshold; `0` disables. |
@@ -116,6 +117,58 @@ Exact rolling 14-day totals come from GitHub's traffic API. Daily rows are retai
 | `BROADCAST_AUDIT_MAX` | `30` | Retained fan-out audit records. |
 | `OPS_ALERTS_ENABLED` | `0` | Broadcast health degradation/recovery. |
 | `OPS_ALERTS_DEBOUNCE_SECONDS` | `60` | Health alert debounce. |
+
+## Repository routing by network and channel
+
+Keep the complete watched inventory in `GITHUB_REPO` and `GITHUB_REPOS`, then
+select where automatic repository Events and Actions announcements appear.
+A shell or systemd environment file can contain:
+
+```sh
+IRC_REPO_ROUTES='{"epiknet:#i/o":"all","undernet:#teuk":"all","libera:#i/o":["mediabot_v3"]}'
+```
+
+This example requires those networks/channels to be enabled and `mediabot_v3`
+to be an unambiguous name in the watched inventory. It sends all watched
+repositories to EpiKnet #i/o and Undernet #teuk, and only the selected repository
+to Libera #i/o. Network identifiers are `epiknet`, `libera` and `undernet`;
+keys and repository matching are case-insensitive. Keys always include the
+channel, even though some historical delivery target ids omit it.
+
+| Value | Selection |
+| --- | --- |
+| `"all"` | Every repository currently in the watched inventory |
+| `["owner/repo", "OtherRepo"]` | Exact watched scopes; short names must be unique |
+| `"none"` or `[]` | No automatic repository announcement on this destination |
+
+An omitted key uses `"*"` when present, otherwise `"all"`. For explicit opt-in:
+
+```sh
+IRC_REPO_ROUTES='{"*":"none","libera:#projects":["octocat/Hello-World","octocat/Spoon-Knife"]}'
+```
+
+Only configured **enabled** network/channel keys are accepted. A typo, unknown
+repository, ambiguous short name or malformed JSON stops `--config-check`
+and startup. Routes select recipients; they do not add repositories or JOINs.
+The maximum is 100 keys, 100 selectors per list and 32768 bytes of JSON.
+
+Restart after changing the environment. Inspect the matrix with
+`--config-check` or `!github routes`; `!github watch` also shows the current
+channel's selection. HTTP status exposes `irc.repo_routes` and broadcast
+targets include `repo_route`. These are read-only diagnostics.
+
+Pending records are rechecked against the current selection when loading and
+before delivery. Narrowing retires excluded obligations without inventing
+acknowledgements. Widening applies to new events and does not replay old
+records to additional recipients. All-excluded events remain visible in
+activity/audit history as `filtered` but do not occupy the delivery queue.
+For old records without repository metadata, known leading repository labels
+are recovered; ambiguous text stays off selected-only destinations.
+
+This setting covers repository webhook/polling events and Actions notices.
+Optional RSS, service-wide operational alerts and read-only commands retain
+their existing behavior. It is a notification preference, not an access-control
+boundary; the dashboard still shows the complete watched inventory.
 
 ## EpiKnet-compatible connection
 

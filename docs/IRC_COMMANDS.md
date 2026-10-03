@@ -70,6 +70,12 @@ Portfolio data is restricted to `GITHUB_ACCOUNT` and public owner repositories.
 | `!github endpoints` | Local HTTP route map. |
 | `!github icons` | Active icon compatibility mode. |
 | `!github events` | Public event classes and deliberate exclusions. |
-| `!github repo` / `watch` | Ordered watched-repository list and primary marker. |
+| `!github repo` / `watch` | Current channel's announcement selection, then the global watched list and primary marker. |
+| `!github routes` | Effective repository announcement selections for every configured network/channel. |
 
 Security-alert payloads are deliberately excluded from public IRC announcements.
+
+Routing is configured with `IRC_REPO_ROUTES` in the daemon's environment.
+These commands inspect it without changing it. Other read-only commands keep
+their existing repository/service scope; routing controls automatic
+Events/Actions announcements, not authorization or the HTTP views.

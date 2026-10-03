@@ -33,9 +33,9 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$profile" in
-  targeted) total=9 ;;
-  fast) total=13 ;;
-  full) total=16 ;;
+  targeted) total=10 ;;
+  fast) total=14 ;;
+  full) total=17 ;;
   *)
     echo "Unknown test profile: $profile" >&2
     exit 64
@@ -139,6 +139,9 @@ check_reconciliation_blackbox() {
 
 check_delivery_blackbox() {
   "$perl_bin" t/delivery-blackbox.pl
+}
+check_routing_blackbox() {
+  "$perl_bin" t/routing-blackbox.pl
 }
 
 check_state_recovery_blackbox() {
@@ -255,6 +258,7 @@ check_public_tree() {
     t/fixtures/reconciliation/new_push.json \
     t/fixtures/reconciliation/overlap.json \
     t/delivery-blackbox.pl \
+    t/routing-blackbox.pl \
     t/reconciliation-blackbox.pl \
     t/state-recovery-blackbox.pl \
     t/webhook-blackbox.pl \
@@ -271,6 +275,7 @@ check_public_tree() {
   [ -x scripts/install.sh ] &&
   [ -x scripts/test.sh ] &&
   [ -x t/delivery-blackbox.pl ] &&
+  [ -x t/routing-blackbox.pl ] &&
   [ -x t/reconciliation-blackbox.pl ] &&
   [ -x t/state-recovery-blackbox.pl ] &&
   [ -x t/webhook-blackbox.pl ]
@@ -304,6 +309,7 @@ run_case 'v0.30 persistent-state compatibility' check_state_v030
 run_case 'signed webhook HTTP black-box' check_webhook_blackbox
 run_case 'webhook and polling reconciliation black-box' check_reconciliation_blackbox
 run_case 'persistent IRC fan-out delivery black-box' check_delivery_blackbox
+run_case 'repository routing per IRC channel black-box' check_routing_blackbox
 run_case 'persistent state disaster recovery black-box' check_state_recovery_blackbox
 
 if [ "$profile" = fast ] || [ "$profile" = full ]; then
