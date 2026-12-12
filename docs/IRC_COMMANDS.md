@@ -1,6 +1,6 @@
 # IRC commands
 
-IRC GitWatch commands are read-only, rate-limited and available in joined channels. Use `!github help` for the live command map.
+IRC GitWatch commands are rate-limited and available in joined channels. Use `!github help` for the live command map.
 
 ## Overview and health
 
@@ -18,6 +18,8 @@ IRC GitWatch commands are read-only, rate-limited and available in joined channe
 
 | Command | Result |
 | --- | --- |
+| `!github ci cancelled` | Show this network/channel setting (default ON). |
+| `!github ci cancelled on` / `off` | Only IRC_CI_EDITORS can change it. Applies to new cancelled CI notices for all repositories routed here. Persists in state. Pending deliveries, CI health, recovery notices and dashboard history are unchanged. |
 | `!github ci` | Latest CI state with health-impacting, branch-only and total failure counts. |
 | `!github reliability` / `slo` | 30-day all-branch pass rate, health signal, recovery, p95 runtime and green streak. |
 | `!github incidents` | Health-impacting incidents, non-blocking branch incidents and the latest inferred recovery. |

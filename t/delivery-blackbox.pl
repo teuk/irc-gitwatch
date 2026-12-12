@@ -106,7 +106,7 @@ my$ok=eval{
   my $r=run_step('connection',"$temp_dir/connection");
   $state_file=$original;
   die "connection fixture failed: $r->{err}" unless !$r->{rc} && $r->{doc};
-  record_check('connection.count',scalar(keys %{$r->{doc}})==31);
+  record_check('connection.count',scalar(keys %{$r->{doc}})==32);
   record_check("connection.$_",$r->{doc}{$_}) for sort keys %{$r->{doc}};
  }
  my$contract_ok=run_config_check(1);my$contract_bad=run_config_check(0);

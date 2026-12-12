@@ -108,6 +108,7 @@ Exact rolling 14-day totals come from GitHub's traffic API. Daily rows are retai
 | `IRC_DELIVERY_RETRY_SECONDS` | `60` | Retry delay after a target rejects even the plain-text attempt. |
 | `IRC_REQUIRED_TARGETS` | empty | Optional comma-separated target ids that must exist in the effective configuration. |
 | `IRC_REPO_ROUTES` | empty | JSON repository selection per `network:#channel`; omitted destinations follow `*`, or `all` by default. |
+| `IRC_CI_EDITORS` | empty | Comma-separated exact `network:nick!user@host` identities for changing CI cancellation notices in joined channels. Case-insensitive, no wildcards. Empty disables writes. Prefer a unique services-enforced account cloak. A shared host or a self-selected ident is not proof of account ownership. |
 | `IRC_COMMAND_COOLDOWN_MS` | `750` | Per-user/channel command cooldown. |
 | IRC_RECONNECT_STABLE_SECONDS | 0 | Reset reconnect backoff only after this many seconds online (1–3600). Zero preserves immediate reset on successful registration. |
 | `IRC_RECONNECT_MAX_SECONDS` | `300` | Maximum reconnect delay. |

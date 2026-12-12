@@ -33,6 +33,30 @@ sub run {
 sub ids {join(',',sort@{$_[0]{targets}||[]})}
 my$policy=encode_json({'epiknet:#shared'=>'all','undernet:#primary'=>'all','undernet:#secondary'=>'none','libera:#shared'=>['Hello-World']});
 my$ok=eval{
+ my$editor={IRC_CI_EDITORS=>'undernet:fixture!u@host'};
+ my$cmd=sub{
+  my($phase,$conf)=@_;
+  my$x=run('cancel','',"cancel-$phase",$conf||$editor);
+  slurp("$x->{wire}/undernet.wire")||'';
+ };
+ check('cancel.default',$cmd->('status')=~/announcements: ON/);
+ check('cancel.no-editors',$cmd->('off',{IRC_CI_EDITORS=>''})=~/permission denied/);
+ check('cancel.host',$cmd->('denied')=~/permission denied/);
+ check('cancel.spelling',$cmd->('invalid')=~/Usage:/);
+ check('cancel.unchanged',$cmd->('status')=~/announcements: ON/);
+ check('cancel.off',$cmd->('off')=~/announcements: OFF/);
+ check('cancel.persisted',$cmd->('status')=~/announcements: OFF/);
+ my$all='epiknet,libera,undernet:#primary,undernet:#secondary';
+ my$items=run('cancel','','cancel-events')->{doc}{pending};
+ check('cancel.count',@$items==9);
+ for my$i(0..8){check("cancel.filter-$i",ids($items->[$i])eq($i<6?'epiknet,libera,undernet:#secondary':$all))}
+ check('cancel.on',$cmd->('on')=~/announcements: ON/);
+ check('cancel.restore',ids(run('cancel','','cancel-events')->{doc}{pending}[0])eq$all);
+ my$only=encode_json({'epiknet:#shared'=>'none','libera:#shared'=>'none','undernet:#secondary'=>'none'});
+ run('only',$only,'cancel-off',$editor);
+ my$left=run('only',$only,'cancel-events')->{doc}{pending};
+ check('cancel.no-fallback',@$left==3&&ids($left->[0])eq'undernet:#primary');
+
  my$r=run('config',$policy,'config');
  check('config.valid-map',$r->{rc}==0&&$r->{out}=~/repo_route=libera:#shared -> octocat\/Hello-World/);
  my@bad=(q{["all"]},'{',q{{"missing:#shared":"all"}},q{{"libera:#typo":"all"}},
