@@ -100,6 +100,15 @@ sub sent_map_is_one {
 }
 
 my$ok=eval{
+ {
+  my $original=$state_file;
+  $state_file="$temp_dir/connection.json";
+  my $r=run_step('connection',"$temp_dir/connection");
+  $state_file=$original;
+  die "connection fixture failed: $r->{err}" unless !$r->{rc} && $r->{doc};
+  record_check('connection.count',scalar(keys %{$r->{doc}})==31);
+  record_check("connection.$_",$r->{doc}{$_}) for sort keys %{$r->{doc}};
+ }
  my$contract_ok=run_config_check(1);my$contract_bad=run_config_check(0);
  record_check('contract.exact-four-targets',$contract_ok->{rc}==0&&$contract_ok->{err}=~/Configuration check: OK/);
  record_check('contract.missing-target-rejected',$contract_bad->{rc}==1&&$contract_bad->{err}=~/IRC_REQUIRED_TARGETS requires missing target epiknet/);

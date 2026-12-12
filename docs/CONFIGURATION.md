@@ -15,6 +15,7 @@ IRC GitWatch reads configuration exclusively from environment variables. Values 
 | `GITHUB_STATE_FILE` | `/var/lib/irc-gitwatch/state.json` | Absolute persistent state path. |
 | `STATE_BACKUP_ENABLED` | `1` | Maintain an atomic `.bak` copy. |
 | `GITHUB_HTTP_PROXY` | empty | Optional HTTP(S) proxy for GitHub requests. |
+| `GITHUB_ENRICHMENT_RESERVE` | `0` | Skip optional commit and failed-job lookups when the reported remaining quota is at or below this value and the reset is still in the future. Zero disables the reserve. |
 | `GITHUB_RATE_SAFETY_SECONDS` | `2` | Safety delay around primary rate reset. |
 | `GITHUB_SECONDARY_BACKOFF_MAX_SECONDS` | `900` | Maximum secondary-limit backoff. |
 
@@ -108,9 +109,11 @@ Exact rolling 14-day totals come from GitHub's traffic API. Daily rows are retai
 | `IRC_REQUIRED_TARGETS` | empty | Optional comma-separated target ids that must exist in the effective configuration. |
 | `IRC_REPO_ROUTES` | empty | JSON repository selection per `network:#channel`; omitted destinations follow `*`, or `all` by default. |
 | `IRC_COMMAND_COOLDOWN_MS` | `750` | Per-user/channel command cooldown. |
+| IRC_RECONNECT_STABLE_SECONDS | 0 | Reset reconnect backoff only after this many seconds online (1–3600). Zero preserves immediate reset on successful registration. |
 | `IRC_RECONNECT_MAX_SECONDS` | `300` | Maximum reconnect delay. |
 | `IRC_IDLE_PING_SECONDS` | `300` | Heartbeat idle threshold; `0` disables. |
-| `IRC_PONG_TIMEOUT_SECONDS` | `60` | Heartbeat timeout. |
+| `IRC_PONG_TIMEOUT_SECONDS` | `60` | Heartbeat timeout. Only a PONG echoing the current token satisfies a probe. |
+| `HEALTH_QUEUE_AGE_SECONDS` | `0` | Degrade health when the oldest pending event reaches this age in seconds (1–31536000). Zero disables the check. No expiry or automatic purge. |
 | `HEALTH_QUEUE_WARN` | `150` | Queue size that degrades health. |
 | `ACTIVITY_HISTORY_MAX` | `20` | Persistent activity entries. |
 | `ACTIVITY_HISTORY_SHOW` | `5` | Entries displayed by default. |

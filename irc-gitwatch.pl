@@ -20,7 +20,7 @@ binmode STDOUT, ':encoding(UTF-8)' or die "STDOUT UTF-8: $!";
 binmode STDERR, ':encoding(UTF-8)' or die "STDERR UTF-8: $!";
 $SIG{PIPE}='IGNORE'; # A proxy/client disconnect must never kill the daemon.
 
-use constant VERSION          => '0.37';
+use constant VERSION          => '0.38-rc4';
 use constant APP_NAME         => 'IRC GitWatch';
 use constant API_VERSION      => '2026-03-10';
 use constant MAX_IRC_BYTES    => 370;
@@ -122,12 +122,15 @@ my %CFG=(
  dashboard_public_url=>env_text('DASHBOARD_PUBLIC_URL',''),
 
  cmd_cooldown      => env_int('IRC_COMMAND_COOLDOWN_MS',750,0,10000)/1000,
+ reconnect_stable  => env_int('IRC_RECONNECT_STABLE_SECONDS',0,0,3600),
  reconnect_max     => env_int('IRC_RECONNECT_MAX_SECONDS',300,30,3600),
  irc_idle_ping     => env_int('IRC_IDLE_PING_SECONDS',300,0,3600),
  irc_pong_timeout  => env_int('IRC_PONG_TIMEOUT_SECONDS',60,10,300),
+ enrich_reserve    => env_int('GITHUB_ENRICHMENT_RESERVE',0,0,100000),
  rate_safety       => env_int('GITHUB_RATE_SAFETY_SECONDS',2,0,60),
  secondary_max     => env_int('GITHUB_SECONDARY_BACKOFF_MAX_SECONDS',900,60,3600),
  http_read_timeout => env_int('HTTP_READ_TIMEOUT_SECONDS',5,1,10),
+ health_queue_age => env_int('HEALTH_QUEUE_AGE_SECONDS',0,0,31536000),
  health_queue_warn => env_int('HEALTH_QUEUE_WARN',150,1,MAX_PENDING),
  ops_alerts        => env_bool('OPS_ALERTS_ENABLED',0),
  ops_debounce      => env_int('OPS_ALERTS_DEBOUNCE_SECONDS',60,10,3600),
@@ -218,7 +221,7 @@ sub config_errors {
 sub config_check { my @e=config_errors(); logmsg('ERROR',$_) for @e; logmsg('INFO','Configuration check: OK') unless @e; @e?1:0 }
 
 # ── Process state ─────────────────────────────────────────────────────────────
-my %STATS=map {($_=>0)} qw(hook_received hook_valid hook_sent hook_dupe hook_invalid hook_suppressed hook_bad_signature hook_bad_content_type hook_missing_headers hook_bad_json hook_wrong_repo hook_read_rejected hook_disabled_requests http_requests http_bad_requests http_chunked_requests http_expect_continue hook_root_alias_hits dashboard_api_requests dashboard_api_errors poll_runs poll_pages poll_gap poll_new poll_sent poll_not_modified poll_errors push_enrich_requests push_enriched push_enrich_errors push_enrich_skipped actions_polls actions_pages actions_gap actions_new actions_sent actions_not_modified actions_errors actions_failures actions_success actions_recoveries actions_enriched actions_enrich_skipped actions_slow_alerts actions_missing_alerts actions_expect_cleared actions_flaky_alerts traffic_cycles traffic_requests traffic_errors traffic_forbidden account_polls account_pages account_not_modified account_errors account_repos_seen account_changes_detected broadcast_enqueued broadcast_completed broadcast_delivery_attempts broadcast_delivery_failures irc_delivery_rejected queue_dropped queue_partial_dropped rate_limit_hits irc_epiknet_sent irc_libera_sent irc_undernet_sent irc_undernet_teuk_sent irc_undernet_miaw_sent irc_epiknet_reconnects irc_libera_reconnects irc_undernet_reconnects irc_heartbeat_pings irc_heartbeat_timeouts irc_join_retries irc_join_rejects http_listener_starts command_throttled state_backups state_recoveries state_save_errors ops_degraded_alerts ops_recovery_alerts rss_polls rss_new rss_sent rss_not_modified rss_unchanged rss_errors);
+my %STATS=map {($_=>0)} qw(hook_received hook_valid hook_sent hook_dupe hook_invalid hook_suppressed hook_bad_signature hook_bad_content_type hook_missing_headers hook_bad_json hook_wrong_repo hook_read_rejected hook_disabled_requests http_requests http_bad_requests http_chunked_requests http_expect_continue hook_root_alias_hits dashboard_api_requests dashboard_api_errors poll_runs poll_pages poll_gap poll_new poll_sent poll_not_modified poll_errors push_enrich_requests push_enriched push_enrich_errors push_enrich_skipped actions_polls actions_pages actions_gap actions_new actions_sent actions_not_modified actions_errors actions_failures actions_success actions_recoveries actions_enriched actions_enrich_skipped actions_slow_alerts actions_missing_alerts actions_expect_cleared actions_flaky_alerts traffic_cycles traffic_requests traffic_errors traffic_forbidden account_polls account_pages account_not_modified account_errors account_repos_seen account_changes_detected broadcast_enqueued broadcast_completed broadcast_delivery_attempts broadcast_delivery_failures irc_delivery_rejected queue_dropped queue_partial_dropped rate_limit_hits dedupe_poll dedupe_actions dedupe_ci_stale commit_cache_hits reserve_skips scan_aborts irc_epiknet_sent irc_libera_sent irc_undernet_sent irc_undernet_teuk_sent irc_undernet_miaw_sent irc_epiknet_reconnects irc_libera_reconnects irc_undernet_reconnects irc_heartbeat_pings irc_heartbeat_timeouts irc_join_retries irc_join_rejects http_listener_starts command_throttled state_backups state_recoveries state_save_errors ops_degraded_alerts ops_recovery_alerts rss_polls rss_new rss_sent rss_not_modified rss_unchanged rss_errors);
 my %STATE=(etag=>'',event_seen=>{},deliveries=>{},fingerprints=>{},pending=>[],history=>[],broadcast_seq=>0,broadcast_history=>[],delivery_stats=>{},last_hook_ok=>0,last_hook_event=>'',last_hook_reject_reason=>'',last_hook_reject_at=>0,last_event_text=>'',last_event_source=>'',last_event_at=>0,actions_seen=>{},actions_etag=>'',last_actions_ok=>0,last_action_name=>'',last_action_conclusion=>'',last_action_url=>'',last_action_at=>0,ci_default_branch=>'',ci_bad_state=>{},ci_running=>{},ci_slow_seen=>{},ci_expected=>{},ci_sha_seen=>{},ci_flap_state=>{},ci_enrich_pending=>[],ci_run_history=>[],traffic_clones=>{},traffic_views=>{},traffic_referrers=>[],traffic_paths=>[],traffic_history=>{},last_traffic_ok=>0,repo_state=>{},account_etag=>'',account_repos=>[],account_history=>{},account_changes=>[],last_account_ok=>0,rss_seen=>{},rss_etag=>'',rss_modified=>'',last_rss_ok=>0,last_rss_title=>'',last_rss_link=>'',rss_id_version=>0,rss_text_version=>0,rss_digest=>'',stats_version=>0,ops_health_key=>'',ops_health_since=>0,ops_health_alerted=>0,ops_degraded_announced=>0);
 my %RUN=(
  started=>time, stopping=>0,
@@ -484,7 +487,7 @@ sub note_broadcast_dropped {
  1;
 }
 sub broadcast_target_snapshot {
- my$q=queue_snapshot();my@rows;
+ my$q=shift || queue_snapshot();my@rows;
  for my$t(enabled_targets()){
   my$c=channel_config($t->{net},$t->{channel});my$d=$STATE{delivery_stats}{$t->{id}}; $d={}unless ref($d)eq'HASH';
   push@rows,{
@@ -494,13 +497,13 @@ sub broadcast_target_snapshot {
    delivery_error=>$c?clean($c->{send_error}||''):'',retry_at=>$c?int($c->{send_retry_at}||0):0,
    plain_only=>$c&&$c->{plain_only}?1:0,
    sent=>int($d->{sent}||0),last_at=>int($d->{last_at}||0),
-   pending=>int($q->{$t->{metric}}||0),oldest_at=>int($q->{$t->{metric}.'_oldest_at'}||0),
+   %{$q->{by_target}{$t->{id}}},
   };
  }
  @rows;
 }
 sub broadcast_payload {
- my@targets=broadcast_target_snapshot();my@recent=reverse@{$STATE{broadcast_history}};
+ my@targets=broadcast_target_snapshot(shift);my@recent=reverse@{$STATE{broadcast_history}};
  splice@recent,5 if@recent>5;
  +{
   configured_targets=>scalar(@targets),pending_events=>scalar(@{$STATE{pending}}),
@@ -510,7 +513,7 @@ sub broadcast_payload {
  };
 }
 sub all_networks_delivered {
- my($item)=@_;my@ids=item_target_ids($item);return 1 unless@ids;
+ my($item)=@_;my@ids=ref($item->{targets}) eq 'ARRAY' ? @{$item->{targets}} : item_target_ids($item);return 1 unless@ids;
  for my$id(@ids){return 0 unless$item->{delivered}{$id}}
  1;
 }
@@ -535,7 +538,7 @@ sub mark_channel_joined {
 }
 sub mark_channel_down {
  my($net,$name,$why)=@_;my$c=channel_config($net,$name);return 0 unless$c;
- cancel_target_receipt($net,$name);
+ $STATS{broadcast_delivery_failures}++ if cancel_target_receipt($net,$name);
  $c->{joined}=0;$c->{join_error}=clean($why||'not joined');
  $c->{next_join}=time+($net->{id}eq'undernet'?$CFG{undernet_join_retry}:10);
  $c->{startup_sent}=0;$c->{startup_pending_until}=0;1;
@@ -736,7 +739,7 @@ sub normalize_ci_history_entry {
  my$workflow_id=int($x->{workflow_id}||0);my$name=short($x->{name}||'GitHub Actions',120);my$branch=short($x->{branch}||'repository',120);
  my$scope=($workflow_id>0?'id:'.$workflow_id:'name:'.lc($name))."\x1f".lc($branch);my$duration=int($x->{duration}||0);$duration=0 if$duration<0;
  +{key=>join(':',$id,$attempt,$conclusion),id=>$id,attempt=>$attempt,workflow_id=>$workflow_id,scope=>$scope,
-   name=>$name,branch=>$branch,conclusion=>$conclusion,at=>$at,started_at=>int($x->{started_at}||0),
+   github_at=>int($x->{github_at}||0),name=>$name,branch=>$branch,conclusion=>$conclusion,at=>$at,started_at=>int($x->{started_at}||0),
    duration=>$duration,sha=>short($x->{sha}||'',64),url=>clean($x->{url}||'')};
 }
 sub prune_state {
@@ -950,8 +953,16 @@ sub public_event { !$PRIVATE_EVENT{$_[0]} }
 sub supported_hook_event { $SUPPORTED_HOOK_EVENT{$_[0]}?1:0 }
 sub fingerprint {
  my($e)=@_;my$k=$e->{kind}//'generic';my$r=$e->{repo}//$CFG{repo};my@p;
+ # Use the configured spelling for both sources, retaining existing hashes
+ # for events that already had that spelling. Branch names stay case-sensitive.
+ my $spec=repo_spec($r);$r=$spec->{name} if $spec;
  @p=($k,$r,$e->{ref},$e->{sha}) if$k eq'push';
- @p=($k,$r,$e->{id}) if!@p&&$k=~/^(?:issue_comment|review_comment|discussion_comment|commit_comment)$/;
+ if($k=~/^(?:issue_comment|review_comment|discussion_comment|commit_comment)$/){
+  @p=($k,$r,$e->{id});
+  my $action=$e->{action}||'created';
+  push @p,$action if $action ne 'created';
+  push @p,$e->{revision} if $action eq 'edited';
+ }
  @p=($k,$r,$e->{action},$e->{actor}) if!@p&&$k eq'star';
  @p=($k,$r,$e->{action},$e->{number},$e->{id}) if!@p&&$k=~/^(?:issue|pr|discussion)$/;
  @p=($k,$r,$e->{id},$e->{attempt}) if!@p&&$k eq'ci_slow';
@@ -961,7 +972,10 @@ sub fingerprint {
  @p=($k,$r,$e->{action},$e->{ref}) if!@p&&$k=~/^(?:create|delete|branch_protection)$/;
  @p=($k,$r,$e->{id},$e->{action}) if!@p&&defined($e->{id})&&$e->{id} ne'';
  @p=($k,$r,$e->{action},$e->{actor},$e->{number},$e->{ref},$e->{sha}) unless@p;
- sha256_hex(join("\x1f",map{clean($_//'')}@p));
+ my $input=join("\x1f",map{clean($_//'')}@p);
+ # Preserve existing byte-range keys. Wide branch names require UTF-8.
+ utf8::downgrade($input,1) or $input=encode('UTF-8',$input);
+ sha256_hex($input);
 }
 
 # ── Event normalization ──────────────────────────────────────────────────────
@@ -973,27 +987,33 @@ sub object_event {
    id=>defined$x{id}?($o->{$x{id}}//$o->{id}):$o->{id},
    url=>defined$x{url}?$o->{$x{url}}:undef};
 }
+sub comment_revision {
+ my ($c)=@_;
+ # An edit timestamp can be shared by multiple changes in the same second.
+ # Only the digest enters the fingerprint, never the body.
+ sha256_hex(encode('UTF-8',join("\x1f",$c->{updated_at}//'', $c->{body}//'')));
+}
 sub normalize_hook {
  my($name,$p)=@_;my$a=$p->{sender}{login}//'someone';my$r=$p->{repository}{full_name}//$CFG{repo};my$act=$p->{action}//'';
  return{kind=>'ping',repo=>$r,actor=>$a,title=>$p->{zen}//'pong'}if$name eq'ping';
  if($name eq'push'){(my$ref=$p->{ref}//'')=~s{^refs/heads/}{};my@c=@{$p->{commits}||[]};my$h=$p->{head_commit}||{};my$sha=$p->{after}||$h->{id}||'';my$n=defined$p->{size}?int$p->{size}:scalar@c;my$title=commit_subject($h->{message}||(@c?$c[-1]{message}:''));return{kind=>'push',repo=>$r,actor=>$p->{pusher}{name}||$a,ref=>$ref,sha=>$sha,count=>$n,forced=>$p->{forced}?1:0,title=>$title,url=>github_push_url($r,$sha,$p->{compare},$n)}}
  if($name eq'issues'){my$o=$p->{issue}||{};my$e=object_event('issue',$act,$r,$a,$o,number=>'number',title=>'title',id=>'updated_at',url=>'html_url');$e->{id}//=$o->{id};return$e}
- if($name eq'issue_comment'){my$o=$p->{issue}||{};my$c=$p->{comment}||{};return{kind=>'issue_comment',action=>$act,repo=>$r,actor=>$a,number=>$o->{number},title=>$o->{title},id=>$c->{id},url=>$c->{html_url}||$o->{html_url}}}
+ if($name eq'issue_comment'){my$o=$p->{issue}||{};my$c=$p->{comment}||{};return{kind=>'issue_comment',revision=>comment_revision($c),action=>$act,repo=>$r,actor=>$a,number=>$o->{number},title=>$o->{title},id=>$c->{id},url=>$c->{html_url}||$o->{html_url}}}
  if($name eq'pull_request'){my$o=$p->{pull_request}||{};my$x=$act;$x='merged'if$x eq'closed'&&$o->{merged};return{kind=>'pr',action=>$x,repo=>$r,actor=>$a,number=>$o->{number}||$p->{number},title=>$o->{title},id=>$o->{updated_at}||$o->{id},url=>$o->{html_url}}}
- if($name=~/^pull_request_review(?:_comment|_thread)?$/){my$pr=$p->{pull_request}||{};my$o=$name eq'pull_request_review'?($p->{review}||{}):$name eq'pull_request_review_comment'?($p->{comment}||{}):($p->{thread}||{});my$k=$name eq'pull_request_review'?'review':$name eq'pull_request_review_comment'?'review_comment':'review_thread';return{kind=>$k,action=>$name eq'pull_request_review'?($o->{state}||$act):$act,repo=>$r,actor=>$a,number=>$pr->{number},title=>$pr->{title},id=>$o->{id}||$pr->{updated_at},url=>$o->{html_url}||$pr->{html_url}}}
+ if($name=~/^pull_request_review(?:_comment|_thread)?$/){my$pr=$p->{pull_request}||{};my$o=$name eq'pull_request_review'?($p->{review}||{}):$name eq'pull_request_review_comment'?($p->{comment}||{}):($p->{thread}||{});my$k=$name eq'pull_request_review'?'review':$name eq'pull_request_review_comment'?'review_comment':'review_thread';return{kind=>$k,revision=>comment_revision($o),action=>$name eq'pull_request_review'?($o->{state}||$act):$act,repo=>$r,actor=>$a,number=>$pr->{number},title=>$pr->{title},id=>$o->{id}||$pr->{updated_at},url=>$o->{html_url}||$pr->{html_url}}}
  if($name eq'release'){my$o=$p->{release}||{};return{kind=>'release',action=>$act,repo=>$r,actor=>$a,title=>$o->{name}||$o->{tag_name},ref=>$o->{tag_name},id=>$o->{id},url=>$o->{html_url}}}
  if($name eq'create'||$name eq'delete'){return{kind=>$name,action=>$p->{ref_type}||'ref',repo=>$r,actor=>$a,ref=>$p->{ref}||'',url=>"https://github.com/$r"}}
  if($name eq'fork'){my$o=$p->{forkee}||{};return{kind=>'fork',repo=>$r,actor=>$a,id=>$o->{full_name}||$o->{id},title=>$o->{full_name},url=>$o->{html_url}}}
  if($name eq'star'){return{kind=>'star',action=>$act,repo=>$r,actor=>$a,id=>$a,url=>"https://github.com/$r/stargazers"}}
  if($name eq'discussion'){my$o=$p->{discussion}||{};return{kind=>'discussion',action=>$act,repo=>$r,actor=>$a,number=>$o->{number},title=>$o->{title},id=>$o->{updated_at}||$o->{id},url=>$o->{html_url}}}
- if($name eq'discussion_comment'){my$d=$p->{discussion}||{};my$c=$p->{comment}||{};return{kind=>'discussion_comment',action=>$act,repo=>$r,actor=>$a,number=>$d->{number},title=>$d->{title},id=>$c->{id},url=>$c->{html_url}||$d->{html_url}}}
+ if($name eq'discussion_comment'){my$d=$p->{discussion}||{};my$c=$p->{comment}||{};return{kind=>'discussion_comment',revision=>comment_revision($c),action=>$act,repo=>$r,actor=>$a,number=>$d->{number},title=>$d->{title},id=>$c->{id},url=>$c->{html_url}||$d->{html_url}}}
  if($name=~/^workflow_(?:run|job)$/){my$o=$p->{$name}||{};return{kind=>$name eq'workflow_run'?'ci':'workflow_job',action=>$act,repo=>$r,actor=>$a,title=>$o->{name},workflow_id=>$o->{workflow_id}||$p->{workflow}{id},detail=>$o->{display_title}||'',ref=>$o->{head_branch},default_branch=>$p->{repository}{default_branch}||'',sha=>$o->{head_sha}||'',id=>$o->{id},attempt=>int($o->{run_attempt}||1),status=>$o->{status}||$act,started_at=>iso8601_epoch($o->{run_started_at}||$o->{created_at}||''),completed_at=>iso8601_epoch($o->{updated_at}||''),conclusion=>$o->{conclusion},event=>$o->{event}||'',url=>$o->{html_url}}}
  if($name=~/^check_(?:run|suite)$/){my$o=$p->{$name}||{};return{kind=>$name,action=>$act,repo=>$r,actor=>$a,title=>$name eq'check_run'?$o->{name}:'check suite',ref=>$o->{head_branch}||$o->{check_suite}{head_branch},id=>$o->{id},conclusion=>$o->{conclusion},url=>$o->{html_url}||"https://github.com/$r/actions"}}
  if($name eq'status'){return{kind=>'commit_status',action=>$p->{state}||$act,repo=>$r,actor=>$a,title=>$p->{context}||'commit status',sha=>$p->{sha},id=>join(':',$p->{sha}//'',$p->{context}//'',$p->{state}//''),url=>$p->{target_url}||"https://github.com/$r/commits"}}
  if($name eq'deployment'){my$o=$p->{deployment}||{};return{kind=>'deployment',action=>$act||'created',repo=>$r,actor=>$a,title=>$o->{environment}||'deployment',ref=>$o->{ref},id=>$o->{id},url=>"https://github.com/$r/deployments"}}
  if($name eq'deployment_status'){my$o=$p->{deployment_status}||{};my$d=$p->{deployment}||{};return{kind=>'deployment_status',action=>$o->{state}||$act,repo=>$r,actor=>$a,title=>$o->{environment}||$d->{environment}||'deployment',ref=>$d->{ref},id=>$o->{id},conclusion=>$o->{state},url=>$o->{environment_url}||$o->{target_url}||"https://github.com/$r/deployments"}}
  if($name eq'repository'){my$o=$p->{repository}||{};return{kind=>'repository',action=>$act,repo=>$r,actor=>$a,id=>$o->{updated_at}||$o->{id},title=>$o->{description},url=>$o->{html_url}}}
- if($name eq'commit_comment'){my$o=$p->{comment}||{};return{kind=>'commit_comment',action=>$act,repo=>$r,actor=>$a,id=>$o->{id},url=>$o->{html_url}}}
+ if($name eq'commit_comment'){my$o=$p->{comment}||{};return{kind=>'commit_comment',revision=>comment_revision($o),action=>$act,repo=>$r,actor=>$a,id=>$o->{id},url=>$o->{html_url}}}
  if($name eq'branch_protection_rule'){my$o=$p->{rule}||{};return{kind=>'branch_protection',action=>$act,repo=>$r,actor=>$a,ref=>$o->{name}||$o->{pattern}||'rule',id=>$o->{id},url=>"https://github.com/$r/settings/branches"}}
  if($name eq'label'){my$o=$p->{label}||{};return{kind=>'label',action=>$act,repo=>$r,actor=>$a,title=>$o->{name},id=>$o->{id},url=>"https://github.com/$r/labels"}}
  if($name eq'milestone'){my$o=$p->{milestone}||{};return{kind=>'milestone',action=>$act,repo=>$r,actor=>$a,number=>$o->{number},title=>$o->{title},id=>$o->{id},url=>$o->{html_url}||"https://github.com/$r/milestones"}}
@@ -1007,7 +1027,7 @@ sub normalize_poll {
  my($e)=@_;my$t=$e->{type}//'';my$p=$e->{payload}||{};my$r=$e->{repo}{name}||$CFG{repo};my$a=$e->{actor}{login}||'someone';
  if($t eq'PushEvent'){(my$ref=$p->{ref}//'')=~s{^refs/heads/}{};my@c=@{$p->{commits}||[]};my$n=defined$p->{distinct_size}?int$p->{distinct_size}:defined$p->{size}?int$p->{size}:scalar@c;my$sha=$p->{head}||(@c?$c[-1]{sha}:'');return{kind=>'push',repo=>$r,actor=>$a,ref=>$ref,sha=>$sha,count=>$n,title=>commit_subject(@c?$c[-1]{message}:''),url=>github_push_url($r,$sha,q{},$n)}}
  if($t eq'IssuesEvent'){my$o=$p->{issue}||{};return{kind=>'issue',action=>$p->{action}||'',repo=>$r,actor=>$a,number=>$o->{number},title=>$o->{title},id=>$o->{updated_at}||$o->{id},url=>$o->{html_url}}}
- if($t eq'IssueCommentEvent'){my$o=$p->{issue}||{};my$c=$p->{comment}||{};return{kind=>'issue_comment',action=>$p->{action}||'',repo=>$r,actor=>$a,number=>$o->{number},title=>$o->{title},id=>$c->{id},url=>$c->{html_url}||$o->{html_url}}}
+ if($t eq'IssueCommentEvent'){my$o=$p->{issue}||{};my$c=$p->{comment}||{};return{kind=>'issue_comment',revision=>comment_revision($c),action=>$p->{action}||'',repo=>$r,actor=>$a,number=>$o->{number},title=>$o->{title},id=>$c->{id},url=>$c->{html_url}||$o->{html_url}}}
  if($t eq'PullRequestEvent'){my$o=$p->{pull_request}||{};my$x=$p->{action}||'';$x='merged'if$x eq'closed'&&$o->{merged};return{kind=>'pr',action=>$x,repo=>$r,actor=>$a,number=>$o->{number}||$p->{number},title=>$o->{title},id=>$o->{updated_at}||$o->{id},url=>$o->{html_url}}}
  if($t eq'PullRequestReviewEvent'){my$pr=$p->{pull_request}||{};my$o=$p->{review}||{};return{kind=>'review',action=>$o->{state}||$p->{action}||'',repo=>$r,actor=>$a,number=>$pr->{number},title=>$pr->{title},id=>$o->{id},url=>$o->{html_url}||$pr->{html_url}}}
  if($t eq'ReleaseEvent'){my$o=$p->{release}||{};return{kind=>'release',action=>$p->{action}||'',repo=>$r,actor=>$a,ref=>$o->{tag_name},title=>$o->{name}||$o->{tag_name},id=>$o->{id},url=>$o->{html_url}}}
@@ -1015,7 +1035,7 @@ sub normalize_poll {
  if($t eq'ForkEvent'){my$o=$p->{forkee}||{};return{kind=>'fork',repo=>$r,actor=>$a,id=>$o->{full_name}||$o->{id},title=>$o->{full_name},url=>$o->{html_url}}}
  return{kind=>'star',action=>'created',repo=>$r,actor=>$a,id=>$a,url=>"https://github.com/$r/stargazers"}if$t eq'WatchEvent';
  return{kind=>'wiki',repo=>$r,actor=>$a,id=>$e->{id},url=>"https://github.com/$r/wiki"}if$t eq'GollumEvent';
- if($t eq'CommitCommentEvent'){my$o=$p->{comment}||{};return{kind=>'commit_comment',repo=>$r,actor=>$a,id=>$o->{id},url=>$o->{html_url}}}
+ if($t eq'CommitCommentEvent'){my$o=$p->{comment}||{};return{kind=>'commit_comment',revision=>comment_revision($o),action=>$p->{action}||'created',repo=>$r,actor=>$a,id=>$o->{id},url=>$o->{html_url}}}
  {kind=>'generic',repo=>$r,actor=>$a,id=>$e->{id},title=>$t,url=>"https://github.com/$r"};
 }
 
@@ -1024,9 +1044,10 @@ sub state_color { my($s)=@_; $s eq'success'?paint(3,$s):$s=~/^(?:failure|error)$
 sub numbered { my($icon,$e,$noun,$color)=@_;my$a=paint(7,bold(irc_content($e->{actor}||'someone')));my$t=irc_short($e->{title},105);$icon.' '.tag().": $a ".paint($color,irc_content($e->{action})||'updated')." $noun ".paint(10,'#'.($e->{number}//'?')).($t?" — $t":'')." — ".clean($e->{url}||"https://github.com/$CFG{repo}") }
 sub format_event_body {
  my($e)=@_;my$k=$e->{kind}||'generic';my$a=paint(7,bold(irc_content($e->{actor}||'someone')));my$u=clean($e->{url}||"https://github.com/$CFG{repo}");my$t=irc_short($e->{title},105);my$x=irc_content($e->{action});
+ my $verb=$x eq 'edited'?'edited a comment':$x eq 'deleted'?'deleted a comment':'commented';
  if($k eq'push'){my$n=int($e->{count}||0);my$ref=paint(10,irc_content($e->{ref}||'repository'));my$force=$e->{forced}?' '.paint(4,'[force]'):'';my$sha=$e->{sha}?paint(14,substr(clean($e->{sha}),0,7)):'';if($n){return icon('push').' '.tag().": $a ".paint(3,'pushed')." $n commit".($n==1?'':'s')." to $ref".($sha?" @ $sha":'')."$force".($t?" — $t":'')." — $u"}return icon('push').' '.tag().": $a ".paint(3,'updated')." $ref".($sha?" @ $sha":'')."$force".($t?" — $t":'')." — $u"}
- return numbered(icon('issue'),$e,'issue',3)if$k eq'issue'; if($k eq'issue_comment'){my$e2={%$e,action=>'commented'};return numbered(icon('comment'),$e2,'on issue',3)} return numbered(icon('pr'),$e,'PR',6)if$k eq'pr';
- if($k eq'review_comment'){my$e2={%$e,action=>'commented'};return numbered(icon('comment'),$e2,'on PR',6)}
+ return numbered(icon('issue'),$e,'issue',3)if$k eq'issue'; if($k eq'issue_comment'){my$e2={%$e,action=>$verb};return numbered(icon('comment'),$e2,'on issue',3)} return numbered(icon('pr'),$e,'PR',6)if$k eq'pr';
+ if($k eq'review_comment'){my$e2={%$e,action=>$verb};return numbered(icon('comment'),$e2,'on PR',6)}
  return numbered(icon('review'),$e,$k eq'review_thread'?'review thread on PR':'PR',6)if$k=~/^(?:review|review_thread)$/;
  return icon('release').' '.tag().": $a ".paint(3,$x||'published').' release '.paint(10,irc_content($e->{ref}||$t||'?'))." — $u"if$k eq'release';
  if($k eq'create'||$k eq'delete'){return icon($k eq'create'?'create':'delete').' '.tag().": $a ".paint($k eq'create'?3:4,$k eq'create'?'created':'deleted').' '.clean($x||'ref').' '.paint(10,irc_content($e->{ref}||'?'))." — $u"}
@@ -1043,7 +1064,7 @@ sub format_event_body {
  if($k=~/^deployment(?:_status)?$/){return icon('deploy').' '.tag().': '.paint(10,$t||'deployment').' — '.state_color($x||($k eq'deployment'?'created':'updated')).($e->{ref}?' on '.paint(10,irc_content($e->{ref})):'')." — $u"}
  return icon('repo').' '.tag().": $a ".paint(6,$x||'updated')." repository settings — $u"if$k eq'repository';
  return icon('wiki').' '.tag().": $a ".paint(6,'updated')." the wiki — $u"if$k eq'wiki';
- return icon('pin').' '.tag().": $a ".paint(6,'commented')." on a commit — $u"if$k eq'commit_comment';
+ return icon('pin').' '.tag().": $a ".paint(6,$verb)." on a commit — $u"if$k eq'commit_comment';
  return icon('protect').' '.tag().": $a ".paint(6,$x||'updated').' branch protection '.paint(10,clean($e->{ref}||'rule'))." — $u"if$k eq'branch_protection';
  return icon('label').' '.tag().": $a ".paint(6,$x||'updated').' label '.paint(10,$t||'?')." — $u"if$k eq'label';
  return icon('milestone').' '.tag().": $a ".paint(6,$x||'updated').' milestone '.paint(10,$t||'?')." — $u"if$k eq'milestone';
@@ -1060,7 +1081,22 @@ sub format_event {
 
 # ── GitHub REST ──────────────────────────────────────────────────────────────
 sub api_headers { my($token,$etag)=@_;my%h=(Accept=>'application/vnd.github+json','X-GitHub-Api-Version'=>API_VERSION);$h{Authorization}="Bearer $token"if defined$token&&$token ne'';$h{'If-None-Match'}=$STATE{etag}if$etag&&$STATE{etag}ne'';\%h }
-sub update_rate { my($r)=@_;return unless$r&&ref$r eq'HASH';$RUN{rate_limit}=$r->{headers}{'x-ratelimit-limit'}//$RUN{rate_limit};$RUN{rate_remaining}=$r->{headers}{'x-ratelimit-remaining'}//$RUN{rate_remaining};$RUN{rate_reset}=$r->{headers}{'x-ratelimit-reset'}//$RUN{rate_reset} }
+sub update_rate {
+ my($r)=@_;return unless ref($r) eq 'HASH';
+ my $h=$r->{headers}||{};
+ for my $field(qw(limit remaining reset)){
+  my $value=$h->{"x-ratelimit-$field"};
+  $RUN{"rate_$field"}=int($value) if defined($value) && $value=~/\A[0-9]{1,12}\z/;
+ }
+}
+sub enrichment_allowed {
+ return 0 unless github_rest_allowed();
+ my $reserve=$CFG{enrich_reserve};
+ return 1 unless $reserve && $RUN{rate_remaining}=~/^\d+$/ && $RUN{rate_remaining}<=$reserve
+   && $RUN{rate_reset}=~/^\d+$/ && $RUN{rate_reset}>time;
+ $STATS{reserve_skips}++;
+ return 0;
+}
 sub rate_limit_message {
  my($r)=@_;return q{} unless$r&&ref$r eq'HASH';
  my$body=$r->{content}//q{};my$d=eval{decode_json($body)};
@@ -1075,12 +1111,18 @@ sub note_github_success {
 sub note_rate_limit {
  my($r,$where,$quiet)=@_;return 0 unless$r&&ref$r eq'HASH';update_rate($r);
  my$now=time;my$until=0;my$why='';
- my$retry=$r->{headers}{'retry-after'};
- if(defined$retry&&$retry=~/^\d+$/&&int($retry)>0){
-  $until=$now+int($retry)+$CFG{rate_safety};$why="Retry-After ${retry}s";
- }elsif(($RUN{rate_remaining}//'')=~/^0$/&&($RUN{rate_reset}//'')=~/^\d+$/&&$RUN{rate_reset}>$now){
-  $until=int($RUN{rate_reset})+$CFG{rate_safety};$why='primary rate reset';
- }else{
+ my $headers=$r->{headers}||{};
+ my $retry=$headers->{'retry-after'};
+ my $reset=$headers->{'x-ratelimit-reset'};
+ if(defined($retry) && $retry=~/\A[0-9]{1,10}\z/ && $retry>0){
+  $until=$now+$retry+$CFG{rate_safety};$why="Retry-After $retry seconds";
+ }
+ # Only combine fields from this response. Never resume before either deadline.
+ if(($headers->{'x-ratelimit-remaining'}//'') eq '0' && defined($reset)
+    && $reset=~/\A[0-9]{1,12}\z/ && $reset>$now && $reset+$CFG{rate_safety}>$until){
+  $until=$reset+$CFG{rate_safety};$why='primary rate reset';
+ }
+ unless($until){
   my$status=int($r->{status}||0);my$msg=lc(rate_limit_message($r));
   if($status==429||($status==403&&$msg=~/(?:secondary rate limit|rate limit|abuse)/)){
    my$n=++$RUN{rate_secondary_streak};$n=5 if$n>5;
@@ -1094,7 +1136,7 @@ sub note_rate_limit {
   $RUN{rate_block_until}=$until;$RUN{rate_block_reason}=clean(($where||'GitHub').": $why");
   logmsg('WARN',"GitHub REST paused for ".int($until-$now)."s — $RUN{rate_block_reason}") unless$quiet;
  }
- int($until-$now);
+ maxn(1,int($RUN{rate_block_until}-$now));
 }
 sub github_rest_allowed {
  my$until=$RUN{rate_block_until}||0;
@@ -1106,22 +1148,36 @@ sub commit_subject_from_response {
  my$d=eval{decode_json($r->{content}//q{})};return q{} unless$d&&ref($d)eq'HASH'&&ref($d->{commit})eq'HASH';
  commit_subject($d->{commit}{message}//q{});
 }
+# Cache only successful subjects for immutable, fully qualified commit IDs.
+my (%commit_titles,@commit_order);
 sub enrich_poll_push {
- my($e,$provided_response)=@_;return 0 unless$e&&ref($e)eq'HASH'&&($e->{kind}||q{})eq'push'&&commit_subject($e->{title}//q{}) eq q{};
+ my($e,$provided_response,$budget)=@_;return 0 unless$e&&ref($e)eq'HASH'&&($e->{kind}||q{})eq'push'&&commit_subject($e->{title}//q{}) eq q{};
  if(!$CFG{commit_enrich}){$STATS{push_enrich_skipped}++;return 0}
  my$repo=clean($e->{repo}//q{});my$sha=clean($e->{sha}//q{});
- if(!repo_spec($repo)||$sha!~m{\A[0-9a-f]{7,64}\z}i||!github_rest_allowed()){$STATS{push_enrich_skipped}++;return 0}
+ if(!repo_spec($repo)||$sha!~m{\A[0-9a-f]{7,64}\z}i){$STATS{push_enrich_skipped}++;return 0}
+ my $key=length($sha)==40 || length($sha)==64 ? lc("$repo:$sha") : '';
+ if($key && exists $commit_titles{$key}){
+  $e->{title}=$commit_titles{$key};$STATS{commit_cache_hits}++;$STATS{push_enriched}++;return 1;
+ }
+ if(($budget && $$budget<=0) || !enrichment_allowed()){$STATS{push_enrich_skipped}++;return 0}
+ $$budget-- if $budget;
  $STATS{push_enrich_requests}++;
  my$r=defined($provided_response)?$provided_response:eval{$COMMIT_HTTP->get("https://api.github.com/repos/$repo/commits/$sha",{headers=>api_headers($RUN{token},0)})};
  if(!$r||ref($r)ne'HASH'){$STATS{push_enrich_errors}++;return 0}
- update_rate($r);note_rate_limit($r,"commit enrichment for $repo",1);note_github_success($r);
+ note_rate_limit($r,"commit enrichment for $repo",1);note_github_success($r);
  my$title=commit_subject_from_response($r);
  if($title eq q{}){$STATS{push_enrich_errors}++;return 0}
+ if($key){
+  delete $commit_titles{shift @commit_order} if @commit_order>=256;
+  push @commit_order,$key;$commit_titles{$key}=$title;
+ }
  $e->{title}=$title;$STATS{push_enriched}++;1;
 }
 sub github_limit_text { github_rest_allowed()?'ready':'paused '.rate_resume_text() }
-sub auth_short { $RUN{auth_state}eq'verified'&&$RUN{auth_events}eq'ok'?'TOKEN OK':$RUN{auth_state}eq'rejected'?'TOKEN BAD':$RUN{auth_state}eq'anonymous'?'ANONYMOUS':$RUN{auth_state}eq'verified'?'TOKEN LIMITED':'AUTH ERROR' }
+sub auth_short { return 'AUTH PAUSED' if $RUN{auth_state} eq 'limited';$RUN{auth_state}eq'verified'&&$RUN{auth_events}eq'ok'?'TOKEN OK':$RUN{auth_state}eq'rejected'?'TOKEN BAD':$RUN{auth_state}eq'anonymous'?'ANONYMOUS':$RUN{auth_state}eq'verified'?'TOKEN LIMITED':'AUTH ERROR' }
 sub auth_check {
+ return 0 unless github_rest_allowed();
+ $RUN{auth_retry}=0;
  $RUN{auth_error}='';$RUN{auth_login}='';$RUN{auth_events}='unchecked';$RUN{auth_actions}='unchecked';
  if($CFG{token}eq''){
   $RUN{auth_state}='anonymous';$RUN{token}='';$RUN{auth_events}='public';$RUN{auth_actions}='public';
@@ -1132,7 +1188,11 @@ sub auth_check {
   $RUN{auth_state}='error';$RUN{auth_error}=$@||'request failed';$RUN{token}='';$RUN{auth_actions}='public';
   logmsg('WARN','GitHub auth check failed; anonymous fallback enabled');return 0
  }
- update_rate($r);
+ my $limited=note_rate_limit($r,'Authentication');
+ if($limited && $r->{status}!=200){
+  $RUN{auth_state}='limited';$RUN{auth_error}='GitHub REST paused';
+  $RUN{auth_retry}=1;return 0;
+ }
  if($r->{status}!=200){
   $RUN{auth_state}=$r->{status}==401?'rejected':'error';$RUN{auth_error}="HTTP $r->{status} $r->{reason}";
   $RUN{token}='';$RUN{auth_actions}='public';
@@ -1145,13 +1205,20 @@ sub auth_check {
  $RUN{token}=$CFG{token};my($events_bad,$actions_bad)=(0,0);
  for my$repo(@REPOS){
   with_repo_context($repo,sub{
+   if(!github_rest_allowed()){
+    $RUN{auth_events}='deferred';$events_bad++;
+    if($CFG{actions_enabled}){$RUN{auth_actions}='deferred';$actions_bad++}
+    return 1;
+   }
    my$e=eval{$HTTP->get("https://api.github.com/repos/$CFG{repo}/events?per_page=1",{headers=>api_headers($CFG{token},0)})};
-   update_rate($e)if$e&&ref($e)eq'HASH';
+   note_rate_limit($e,'Events probe');
    if(!$e||ref($e)ne'HASH'||$e->{status}!=200){$RUN{auth_events}=$e&&ref($e)eq'HASH'?"HTTP $e->{status} $e->{reason}":'error';$events_bad++;logmsg('WARN',"GitHub events probe failed for $CFG{repo}: $RUN{auth_events}")}
    else{$RUN{auth_events}='ok'}
    if($CFG{actions_enabled}){
+    if(!github_rest_allowed()){$RUN{auth_actions}='deferred';$actions_bad++;return 1}
     my$a=eval{$HTTP->get("https://api.github.com/repos/$CFG{repo}/actions/runs?per_page=1",{headers=>api_headers($CFG{token},0)})};
-    update_rate($a)if$a&&ref($a)eq'HASH';
+    my $paused=note_rate_limit($a,'Actions probe');
+    if($paused && $a->{status}!=200){$RUN{auth_actions}='deferred';$actions_bad++;return 1}
     if($a&&ref($a)eq'HASH'&&$a->{status}==200){$RUN{auth_actions}='ok';$RUN{actions_auth_mode}='authenticated'}
     else{$RUN{auth_actions}=$a&&ref($a)eq'HASH'?"HTTP $a->{status} $a->{reason}":'error';$RUN{actions_auth_mode}='anonymous-fallback';$actions_bad++;logmsg('WARN',"GitHub Actions probe for $CFG{repo} is $RUN{auth_actions}; public fallback enabled")}
    }else{$RUN{auth_actions}='off'}
@@ -1178,43 +1245,54 @@ sub fetch_events_page {
  if($conditional){
   my$min=int($r->{headers}{'x-poll-interval'}||60);$RUN{poll_min}=$min<60?60:$min;
  }
- if($r->{status}==304){$RUN{last_api_error}='';$RUN{last_api_ok}=time;$STATS{poll_not_modified}++;return{items=>[],next=>'',not_modified=>1}}
+ if($conditional && $r->{status}==304){$RUN{last_api_error}='';$RUN{last_api_ok}=time;$STATS{poll_not_modified}++;return{items=>[],next=>'',not_modified=>1}}
  if(!$r->{success}){$RUN{last_api_error}="HTTP $r->{status} $r->{reason}";$STATS{poll_errors}++;return}
  my$ev=eval{decode_json($r->{content})};if(!$ev||ref$ev ne'ARRAY'){$RUN{last_api_error}='invalid JSON';$STATS{poll_errors}++;return}
- $STATE{etag}=$r->{headers}{etag}//$STATE{etag} if$conditional;
+
  $RUN{last_api_error}='';$RUN{last_api_ok}=time;
- {items=>$ev,next=>next_link($r),not_modified=>0};
+ {items=>$ev,next=>next_link($r),not_modified=>0,etag=>($r->{headers}{etag}//'')};
 }
+# Commit first-page validators only with the processed batch. A state
+# save between HTTP requests must never acknowledge an unfinished scan.
 sub process_events_batch {
- my($fresh,$ev)=@_;my%once;my$enrichment_budget=$CFG{commit_enrich_max};
+ my($fresh,$ev,$etag)=@_;my%once;my$enrichment_budget=$CFG{commit_enrich_max};
  my@uniq=grep{!defined($_->{id})||!$once{$_->{id}}++}@$ev;$ev=\@uniq;
  if($$fresh){
-  $STATE{event_seen}{$_->{id}}=time for grep{defined$_->{id}}@$ev;$$fresh=0;save_state();return 1;
+  $STATE{event_seen}{$_->{id}}=time for grep{defined$_->{id}}@$ev;$$fresh=0;$STATE{etag}=$etag if defined $etag;save_state();return 1;
  }
  my@new=grep{defined$_->{id}&&!$STATE{event_seen}{$_->{id}}}@$ev;$STATS{poll_new}+=scalar@new;
  for my$raw(reverse@new){
-  my$n=normalize_poll($raw);kick_actions()if($n->{kind}||'')eq'push';my$f=fingerprint($n);
-  if(!$STATE{fingerprints}{$f}){if(($n->{kind}||'')eq'push'&&commit_subject($n->{title}//q{}) eq q{}){if($enrichment_budget>0){$enrichment_budget--;enrich_poll_push($n)}else{$STATS{push_enrich_skipped}++}}expect_ci_for_push($n)if($n->{kind}||'')eq'push';$STATE{fingerprints}{$f}=time;enqueue(format_event($n),'poll',1,$n->{repo}||$CFG{repo})}
+  my$n=normalize_poll($raw);my$f=fingerprint($n);
+  if($STATE{fingerprints}{$f}){$STATS{dedupe_poll}++;next}
+  kick_actions() if ($n->{kind}||'') eq 'push';
+  if(($n->{kind}||'') eq 'push'){
+   enrich_poll_push($n,undef,\$enrichment_budget) unless length commit_subject($n->{title}//'');
+   expect_ci_for_push($n);
+  }
+  $STATE{fingerprints}{$f}=time;
+  enqueue(format_event($n),'poll',1,$n->{repo}||$CFG{repo});
   $STATE{event_seen}{$raw->{id}}=time;
  }
- $STATE{event_seen}{$_->{id}}=time for grep{defined$_->{id}}@$ev;save_state();1;
+ $STATE{event_seen}{$_->{id}}=time for grep{defined$_->{id}}@$ev;
+ $STATE{etag}=$etag if defined $etag;
+ save_state();1;
 }
 sub reconcile {
  my($fresh)=@_;return 0 unless$CFG{poll_enabled}&&time>=$RUN{next_poll}&&github_rest_allowed()&&!$RUN{events_scan};
  my$res=fetch_events_page($CFG{api_url},1);$RUN{next_poll}=time+maxn($CFG{reconcile},$RUN{poll_min});return 1 unless$res;
  return 1 if$res->{not_modified};
  my$ev=$res->{items};
- return process_events_batch($fresh,$ev) if$$fresh;
+ return process_events_batch($fresh,$ev,$res->{etag}) if$$fresh;
  my$known=grep{defined$_->{id}&&$STATE{event_seen}{$_->{id}}}@$ev;
  if(!$known&&@$ev>=100&&$res->{next}&&$CFG{events_max_pages}>1){
-  $RUN{events_scan}={items=>[@$ev],next=>$res->{next},pages=>1};return 1;
+  $RUN{events_scan}={etag=>$res->{etag},items=>[@$ev],next=>$res->{next},pages=>1};return 1;
  }
- process_events_batch($fresh,$ev);
+ process_events_batch($fresh,$ev,$res->{etag});
 }
 sub continue_events_scan {
  my($fresh)=@_;my$s=$RUN{events_scan};return 0 unless$s&&github_rest_allowed();
  my$res=fetch_events_page($s->{next},0);
- if(!$res){$RUN{events_scan}=undef;return 1}
+ if(!$res){$STATS{scan_aborts}++;$RUN{events_scan}=undef;return 1}
  push@{$s->{items}},@{$res->{items}};$s->{pages}++;
  my$known=grep{defined$_->{id}&&$STATE{event_seen}{$_->{id}}}@{$res->{items}};
  my$done=$known||!$res->{next}||$s->{pages}>=$CFG{events_max_pages};
@@ -1222,7 +1300,7 @@ sub continue_events_scan {
  if(!$known&&$res->{next}&&$s->{pages}>=$CFG{events_max_pages}){
   $STATS{poll_gap}++;logmsg('WARN',"Events catch-up reached page limit $CFG{events_max_pages}; oldest activity may require a larger window");
  }
- my@all=@{$s->{items}};$RUN{events_scan}=undef;process_events_batch($fresh,\@all);1;
+ my@all=@{$s->{items}};$RUN{events_scan}=undef;process_events_batch($fresh,\@all,$s->{etag});1;
 }
 
 
@@ -1393,7 +1471,7 @@ sub flush_ci_enrichment_pending {
 }
 sub process_ci_enrichment {
  return 0 unless@{$STATE{ci_enrich_pending}};
- return flush_ci_enrichment_pending() unless github_rest_allowed();
+ return flush_ci_enrichment_pending() unless enrichment_allowed();
  my$item=shift@{$STATE{ci_enrich_pending}};my$e=$item->{event};
  enrich_failed_jobs($e);enqueue(format_event($e),'actions',1,$e->{repo}||$CFG{repo});save_state();1;
 }
@@ -1416,7 +1494,7 @@ sub record_ci_run_history {
  my($runs)=@_;return 0 unless ref($runs)eq'ARRAY';my%seen=map{($_->{key}=>1)}grep{ref($_)eq'HASH'}@{$STATE{ci_run_history}};my$added=0;
  for my$r(@$runs){next unless ref($r)eq'HASH'&&clean($r->{status}||'')eq'completed';my$e=normalize_action_run($r);next unless int($e->{id}||0)>0&&clean($e->{conclusion}||'')ne'';
   my$at=int($e->{completed_at}||time);my$duration=$e->{started_at}&&$at>=$e->{started_at}?int($at-$e->{started_at}):0;
-  my$x=normalize_ci_history_entry({id=>$e->{id},attempt=>$e->{attempt},workflow_id=>$e->{workflow_id},scope=>ci_scope_key($e),name=>$e->{title},branch=>$e->{ref},conclusion=>$e->{conclusion},at=>$at,started_at=>$e->{started_at},duration=>$duration,sha=>$e->{sha},url=>$e->{url}});
+  my$x=normalize_ci_history_entry({github_at=>$e->{completed_at},id=>$e->{id},attempt=>$e->{attempt},workflow_id=>$e->{workflow_id},scope=>ci_scope_key($e),name=>$e->{title},branch=>$e->{ref},conclusion=>$e->{conclusion},at=>$at,started_at=>$e->{started_at},duration=>$duration,sha=>$e->{sha},url=>$e->{url}});
   next unless$x&&!$seen{$x->{key}}++;push@{$STATE{ci_run_history}},$x;$added++;
  }
  if($added){my$now=time;@{$STATE{ci_run_history}}=sort{($a->{at}||0)<=>($b->{at}||0)}grep{($_->{at}||0)>=$now-MAX_CI_DAYS*86400}@{$STATE{ci_run_history}};splice@{$STATE{ci_run_history}},0,@{$STATE{ci_run_history}}-MAX_CI_RUNS if@{$STATE{ci_run_history}}>MAX_CI_RUNS}
@@ -1452,6 +1530,41 @@ sub ci_reliability_summary {
    latest=>{%$last},active=>[map{{%$_}}@active],health_active=>[map{{%$_}}@health],branch_active=>[map{{%$_}}@branch],recent=>[map{{%$_}}@recent],resolved=>[map{{%$_}}@resolved]};
 }
 sub ci_reliability_payload { my$s=ci_reliability_summary();+{%$s,repo=>$CFG{repo},retained_runs=>scalar(@{$STATE{ci_run_history}}),retention=>{days=>MAX_CI_DAYS,max_runs=>MAX_CI_RUNS}} }
+# A webhook does not advance the polling cursor. Instead use the per-repo
+# history and completed poll keys to reject regressions across both sources.
+sub ci_observations {
+ my (%done,%latest);
+ for my $row (@{$STATE{ci_run_history}}){
+  my $scope=$row->{scope};
+  $latest{$scope}=maxn($latest{$scope}||0,$row->{github_at}||0);
+  my $id=$row->{id};
+  $done{$id}=maxn($done{$id}||0,$row->{attempt}||1);
+ }
+ for my $key(keys %{$STATE{actions_seen}}){
+  next unless $key=~/\A(\d+):(\d+):.+\z/;
+  my ($id,$attempt)=($1,$2);
+  $done{$id}=maxn($done{$id}||0,$attempt);
+ }
+ return {finished=>\%done,latest=>\%latest};
+}
+sub ci_historical {
+ my($e,$obs)=@_;
+ # Compare only timestamps supplied by GitHub, never local receipt times.
+ return 0 unless ($e->{action}||'') eq 'completed' && $e->{completed_at};
+ return ($obs->{latest}{ci_scope_key($e)}||0)>$e->{completed_at};
+}
+sub ci_obsolete {
+ my($e,$done)=@_;my $id=$e->{id}||0;
+ return 0 unless $id;
+ my $attempt=$e->{attempt}||1;
+ my $active=$STATE{ci_running}{$id};
+ return 1 if ($done->{finished}{$id}||0)>=$attempt;
+ return 0 unless $active;
+ return 1 if ($active->{attempt}||1)>$attempt;
+ return 1 if ($active->{attempt}||1)==$attempt && ($active->{status}||'') eq 'in_progress'
+   && ($e->{status}||'')=~/^(?:requested|queued|pending|waiting)$/;
+ return 0;
+}
 sub update_running_ci_event {
  my($e,$allow_slow)=@_;return 0 unless$e&&($e->{kind}||'')eq'ci'&&int($e->{id}||0)>0;
  note_ci_sha_seen($e->{sha});my$cleared=clear_ci_expectation($e->{sha});
@@ -1461,6 +1574,9 @@ sub update_running_ci_event {
  }
  return 0 unless$status=~/^(?:queued|requested|waiting|pending|in_progress)$/;
  my$now=int(time);my$old=$STATE{ci_running}{$id};
+ if($old && ($old->{attempt}||1)<($e->{attempt}||1)){
+  delete $STATE{ci_slow_seen}{$id};$old=undef;
+ }
  my$started=int($e->{started_at}||0);$started=int($old->{started_at}||0)if!$started&&ref($old)eq'HASH';$started=$now unless$started;
  my$new={
   id=>$id,workflow_id=>int($e->{workflow_id}||0),name=>clean($e->{title}||'GitHub Actions'),
@@ -1574,40 +1690,60 @@ sub fetch_actions_page {
   if($actions_token ne''&&($r->{status}==401||$r->{status}==403)&&!$limited){
    $RUN{actions_auth_mode}='anonymous-fallback';
    logmsg('WARN',"GitHub Actions authenticated access rejected ($r->{status}); next poll will use public access");
-  }else{$RUN{actions_auth_mode}=$RUN{token}ne''?'authenticated':'anonymous'}
+  }elsif(!$limited){$RUN{actions_auth_mode}=$RUN{token}ne''?'authenticated':'anonymous'}
  }
  if(!$r||ref$r ne'HASH'){$RUN{actions_error}=clean($@||'request failed');$RUN{actions_error_streak}++;$STATS{actions_errors}++;return}
- update_rate($r);
- if($r->{status}==304){$RUN{actions_error}='';$RUN{actions_error_streak}=0;$STATE{last_actions_ok}=time;$STATS{actions_not_modified}++;return{runs=>[],next=>'',not_modified=>1}}
+ if($conditional && $r->{status}==304){$RUN{actions_error}='';$RUN{actions_error_streak}=0;$STATE{last_actions_ok}=time;$STATS{actions_not_modified}++;return{runs=>[],next=>'',not_modified=>1}}
  if(!$r->{success}){$RUN{actions_error}="HTTP $r->{status} $r->{reason}";$RUN{actions_error_streak}++;$STATS{actions_errors}++;return}
  my$d=eval{decode_json($r->{content})};
  if(!$d||ref$d ne'HASH'||ref($d->{workflow_runs})ne'ARRAY'){$RUN{actions_error}='invalid JSON';$RUN{actions_error_streak}++;$STATS{actions_errors}++;return}
- $STATE{actions_etag}=$r->{headers}{etag}//$STATE{actions_etag} if$conditional;
+
  $STATE{last_actions_ok}=time;$RUN{actions_error}='';$RUN{actions_error_streak}=0;
  my$runs=$d->{workflow_runs};
  if($conditional&&grep{clean($_->{status}//'') ne'completed'}@$runs){
   my$until=time+300;$RUN{actions_fast_until}=$until if$RUN{actions_fast_until}<$until;
  }
- {runs=>$runs,next=>next_link($r),not_modified=>0};
+ {runs=>$runs,next=>next_link($r),not_modified=>0,etag=>($r->{headers}{etag}//'')};
+}
+sub note_last_ci {
+ my($e)=@_;
+ $STATE{last_action_name}=clean($e->{title}||'GitHub Actions');
+ $STATE{last_action_conclusion}=clean($e->{conclusion}||'');
+ $STATE{last_action_url}=clean($e->{url}||'');
+ $STATE{last_action_at}=time;
 }
 sub process_actions_batch {
- my($fresh,$runs)=@_;my%once;
+ my($fresh,$runs,$etag)=@_;my%once;
  my@uniq=grep{my$k=action_key($_);!$once{$k}++}@$runs;$runs=\@uniq;
  my$default_branch_changed=learn_ci_default_branch($runs);
- my$running_changed=refresh_running_ci($runs,!$$fresh);
+ my $done=ci_observations();
+ my %completed_here;
+ for my $r (@$runs){
+  next unless ($r->{status}||'') eq 'completed' && defined $r->{id};
+  my $id=$r->{id};
+  $completed_here{$id}=maxn($completed_here{$id}||0,$r->{run_attempt}||1);
+ }
+ my ($running_changed,$latest)=(0,undef);
+ for my $r (@$runs){
+  my $e=normalize_action_run($r);
+  next if ci_obsolete($e,$done);
+  next if $e->{status} ne 'completed' && ($completed_here{$e->{id}||0}||0)>=$e->{attempt};
+  $running_changed+=update_running_ci_event($e,!$$fresh);
+  $latest||=$e if $e->{status} eq 'completed' && !ci_historical($e,$done);
+ }
  my@completed=grep{clean($_->{status}//'')eq'completed'&&defined$_->{id}}@$runs;
  my$history_added=record_ci_run_history(\@completed);
- if(@completed){
-  my$r=$completed[0];$STATE{last_action_name}=clean($r->{name}||$r->{display_title}||'GitHub Actions');
-  $STATE{last_action_conclusion}=clean($r->{conclusion}||'');
-  $STATE{last_action_url}=clean($r->{html_url}||'');$STATE{last_action_at}=time;
- }
+ note_last_ci($latest) if $latest;
 
  if($$fresh){
   $STATE{actions_seen}{action_key($_)}=time for@completed;
-  $STATE{ci_bad_state}={};
-  for my$r(reverse@completed){my$e=normalize_action_run($r);ci_track_state($e);track_ci_flap($e,0)}
-  $$fresh=0;save_state();
+  # Keep incidents already opened by live hooks while the baseline loads.
+  for my$r(reverse@completed){
+   my$e=normalize_action_run($r);
+   next if ci_obsolete($e,$done) || ci_historical($e,$done) || $STATE{fingerprints}{fingerprint($e)};
+   ci_track_state($e);track_ci_flap($e,0);
+  }
+  $$fresh=0;$STATE{actions_etag}=$etag if defined $etag;save_state();
   logmsg('INFO','GitHub Actions baseline established — '.scalar(@completed).' completed run(s), no replay');
   return 1;
  }
@@ -1616,31 +1752,36 @@ sub process_actions_batch {
  for my$r(reverse@new){
   my$key=action_key($r);$STATE{actions_seen}{$key}=time;$STATS{actions_new}++;
   my$e=normalize_action_run($r);
-  my$recovered=ci_track_state($e);track_ci_flap($e,1);
   if(ci_bad($e->{conclusion})){$STATS{actions_failures}++}else{$STATS{actions_success}++}
+  if(ci_obsolete($e,$done) || ci_historical($e,$done) || $STATE{fingerprints}{fingerprint($e)}){
+   $STATS{dedupe_actions}++;next;
+  }
+  my$recovered=ci_track_state($e);track_ci_flap($e,1);
   $STATS{actions_recoveries}++ if$recovered;
   next unless ci_should_announce($e);
   queue_ci_announcement($e);
  }
- save_state() if@new||$running_changed||$history_added||$default_branch_changed;1;
+ my $tag_changed=defined($etag) && $STATE{actions_etag} ne $etag;
+ $STATE{actions_etag}=$etag if $tag_changed;
+ save_state() if$tag_changed||@new||$running_changed||$history_added||$default_branch_changed;1;
 }
 sub reconcile_actions {
  my($fresh)=@_;return 0 unless$CFG{actions_enabled}&&time>=$RUN{actions_next}&&github_rest_allowed()&&!$RUN{actions_scan};
  my$res=fetch_actions_page($CFG{actions_url},1);$RUN{actions_next}=time+actions_delay();return 1 unless$res;
  return 1 if$res->{not_modified};
  my$runs=$res->{runs};
- return process_actions_batch($fresh,$runs) if$$fresh;
+ return process_actions_batch($fresh,$runs,$res->{etag}) if$$fresh;
  my@completed=grep{clean($_->{status}//'')eq'completed'&&defined$_->{id}}@$runs;
  my$known=grep{$STATE{actions_seen}{action_key($_)}}@completed;
  if(!$known&&@$runs>=$CFG{actions_per_page}&&$res->{next}&&$CFG{actions_max_pages}>1){
-  $RUN{actions_scan}={runs=>[@$runs],next=>$res->{next},pages=>1};return 1;
+  $RUN{actions_scan}={etag=>$res->{etag},runs=>[@$runs],next=>$res->{next},pages=>1};return 1;
  }
- process_actions_batch($fresh,$runs);
+ process_actions_batch($fresh,$runs,$res->{etag});
 }
 sub continue_actions_scan {
  my($fresh)=@_;my$s=$RUN{actions_scan};return 0 unless$s&&github_rest_allowed();
  my$res=fetch_actions_page($s->{next},0);
- if(!$res){$RUN{actions_scan}=undef;return 1}
+ if(!$res){$STATS{scan_aborts}++;$RUN{actions_scan}=undef;return 1}
  push@{$s->{runs}},@{$res->{runs}};$s->{pages}++;
  my@completed=grep{clean($_->{status}//'')eq'completed'&&defined$_->{id}}@{$res->{runs}};
  my$known=grep{$STATE{actions_seen}{action_key($_)}}@completed;
@@ -1649,7 +1790,7 @@ sub continue_actions_scan {
  if(!$known&&$res->{next}&&$s->{pages}>=$CFG{actions_max_pages}){
   $STATS{actions_gap}++;logmsg('WARN',"Actions catch-up reached page limit $CFG{actions_max_pages}; oldest runs may require a larger window");
  }
- my@all=@{$s->{runs}};$RUN{actions_scan}=undef;process_actions_batch($fresh,\@all);1;
+ my@all=@{$s->{runs}};$RUN{actions_scan}=undef;process_actions_batch($fresh,\@all,$s->{etag});1;
 }
 
 
@@ -1671,8 +1812,8 @@ sub account_fetch_page {
  $STATS{account_polls}++if$conditional;$STATS{account_pages}++;
  my$r=eval{$HTTP->get($url,{headers=>account_headers($conditional)})};
  if(!$r||ref($r)ne'HASH'){$RUN{account_error}=clean($@||'request failed');$STATS{account_errors}++;return}
- my$limited=note_rate_limit($r,'Account');note_github_success($r)unless$limited;update_rate($r);
- if($r->{status}==304){$RUN{account_error}='';$STATE{last_account_ok}=time;$STATS{account_not_modified}++;return{repos=>[],next=>'',not_modified=>1,etag=>$STATE{account_etag}}}
+ my$limited=note_rate_limit($r,'Account');note_github_success($r)unless$limited;
+ if($conditional && $r->{status}==304){$RUN{account_error}='';$STATE{last_account_ok}=time;$STATS{account_not_modified}++;return{repos=>[],next=>'',not_modified=>1,etag=>$STATE{account_etag}}}
  if(!$r->{success}){$RUN{account_error}="HTTP $r->{status} $r->{reason}";$STATS{account_errors}++;return}
  my$d=eval{decode_json($r->{content})};
  if(ref($d)ne'ARRAY'){$RUN{account_error}='invalid repository inventory JSON';$STATS{account_errors}++;return}
@@ -1736,7 +1877,7 @@ sub account_payload { my$s=account_status_payload();+{%$s,repos=>[map{{%$_}}@{$S
 sub finish_account_scan {
  my($scan)=@_;my%seen;my@repos=grep{!$seen{lc($_->{full_name})}++}@{$scan->{repos}||[]};
  @repos=sort{lc($a->{name})cmp lc($b->{name})}@repos;$STATS{account_changes_detected}+=account_record_changes(\@repos);$STATE{account_repos}=\@repos;
- $STATE{account_etag}=$scan->{etag}if clean($scan->{etag}//'')ne'';$STATE{last_account_ok}=time;
+ $STATE{account_etag}=$scan->{etag}//'';$STATE{last_account_ok}=time;
  $STATS{account_repos_seen}+=scalar@repos;$RUN{account_error}='';account_record_history();save_state();
 }
 sub continue_account_scan {
@@ -1786,7 +1927,8 @@ sub traffic_fetch_stage {
  $STATS{traffic_requests}++;
  my$r=eval{$HTTP->get($url,{headers=>api_headers($CFG{token},0)})};
  if(!$r||ref$r ne'HASH'){$RUN{traffic_error}=clean($@||'request failed');$STATS{traffic_errors}++;return}
- my$limited=note_rate_limit($r,'Traffic');note_github_success($r) unless$limited;update_rate($r);
+ my$limited=note_rate_limit($r,'Traffic');note_github_success($r) unless$limited;
+ if($limited && !$r->{success}){$RUN{traffic_error}='GitHub REST paused';return}
  if($r->{status}==403){$RUN{traffic_error}='HTTP 403 traffic permission denied';$RUN{traffic_permission}='forbidden';$STATS{traffic_forbidden}++;return}
  if(!$r->{success}){$RUN{traffic_error}="HTTP $r->{status} $r->{reason}";$STATS{traffic_errors}++;return}
  my$d=eval{decode_json($r->{content})};
@@ -2175,6 +2317,32 @@ sub schedule_reconnect {
 sub reset_reconnect {
  my($net)=@_;$net->{reconnect_delay}=10;$net->{next_reconnect}=0;
 }
+sub connection_ready {
+ my($net,$socket,$buf)=@_;
+ my $now=time;
+ my $counter='irc_'.$net->{id}.'_reconnects';
+ $STATS{$counter}++ if $net->{last_join} && exists $STATS{$counter};
+ @{$net}{qw(socket up buf next_send startup_sent last_join last_rx last_ping pong_deadline ping_token send_cursor connected_at next_reconnect)}
+   =($socket,1,$buf,$now,0,$now,$now,0,0,'',0,$now,0);
+ reset_reconnect($net) unless $CFG{reconnect_stable};
+}
+sub connection_snapshot {
+ my $now=int(time);
+ my %connections;
+ for my $net(enabled_nets()){
+  my $delay=int(($net->{next_reconnect}||0)-$now);
+  $connections{$net->{id}}={
+   connected_seconds=>$net->{up}?queue_age_seconds($net->{connected_at},$now):0,
+   reconnect_in_seconds=>!$net->{up} && $delay>0?$delay:0,
+   pong_pending=>$net->{pong_deadline}?1:0,
+   last_pong_at=>int($net->{last_pong_at}||0),
+   heartbeat_timeouts_total=>int($net->{heartbeat_timeouts}||0),
+   unexpected_pongs_total=>int($net->{unexpected_pongs}||0),
+   disconnects_total=>int($net->{disconnects}||0),
+  };
+ }
+ return \%connections;
+}
 sub sasl_plain_lines {
  my($account,$password)=@_;my$payload=encode_base64("\0$account\0$password",'');
  my@out;while(length$payload){push@out,substr($payload,0,400,'')}
@@ -2184,10 +2352,10 @@ sub sasl_plain_lines {
 sub heartbeat_once {
  return 0 unless$CFG{irc_idle_ping}>0;my$now=time;my$did=0;
  for my$net(online_nets()){
-  if($net->{pong_deadline}&&$now>$net->{pong_deadline}){$STATS{irc_heartbeat_timeouts}++;irc_disconnect($net,'heartbeat timeout');$did++;next}
+  if($net->{pong_deadline}&&$now>$net->{pong_deadline}){$net->{heartbeat_timeouts}++;$STATS{irc_heartbeat_timeouts}++;irc_disconnect($net,'heartbeat timeout');$did++;next}
   next if$net->{pong_deadline};
   my$last=$net->{last_rx}||$net->{last_join}||$now;next if$now-$last<$CFG{irc_idle_ping};
-  my$token='ghw-'.$net->{id}.'-'.int($now);
+  my$token='ghw-'.$net->{id}.'-'.int($now).'-'.(++$net->{ping_sequence});
   if(irc_raw($net,"PING :$token")){$net->{last_ping}=$now;$net->{pong_deadline}=$now+$CFG{irc_pong_timeout};$net->{ping_token}=$token;$STATS{irc_heartbeat_pings}++;$did++}
  }
  $did;
@@ -2216,27 +2384,65 @@ sub recent_history {
  my($limit)=@_;$limit=int($limit||$CFG{history_show});$limit=1 if$limit<1;$limit=$CFG{history_show}if$limit>$CFG{history_show};
  my@h=reverse@{$STATE{history}};splice@h,$limit if@h>$limit;@h;
 }
+sub queue_age_seconds {
+ my($created,$now)=@_;
+ return 0 unless $created && $created<$now;
+ int($now-$created);
+}
 sub queue_snapshot {
- my%out=(total=>scalar(@{$STATE{pending}}),oldest_at=>0);
- my%net_seen;
- for my$t(enabled_targets()){
-  $out{$t->{metric}}=0;$out{$t->{metric}.'_oldest_at'}=0;
-  my$nid=$t->{net}{id};$out{$nid}=0;$out{$nid.'_oldest_at'}=0 unless$net_seen{$nid}++;
+ my $now=int(time);
+ my @targets=enabled_targets();
+ my %target=map { $_->{id}=>$_ } @targets;
+ my %out=(total=>scalar(@{$STATE{pending}}),oldest_at=>0,capacity=>MAX_PENDING,
+          obligations=>0,partial_events=>0,age_warn_seconds=>$CFG{health_queue_age},
+          by_target=>{},by_repo=>{});
+ my %known=map { repo_key($_)=>1 } configured_repo_names();
+ for my $key (keys %known,'_global','_unknown'){
+  $out{by_repo}{$key}={events=>0,obligations=>0,oldest_at=>0};
  }
- for my$item(@{$STATE{pending}}){
-  my$c=int($item->{created}||0);$out{oldest_at}=$c if$c&&(!$out{oldest_at}||$c<$out{oldest_at});
-  my%wanted=map{($_=>1)}item_target_ids($item);my%pending_net;
-  for my$t(enabled_targets()){
-   next unless$wanted{$t->{id}};next if$item->{delivered}{$t->{id}};
-   my$m=$t->{metric};$out{$m}++;
-   my$mk=$m.'_oldest_at';$out{$mk}=$c if$c&&(!$out{$mk}||$c<$out{$mk});
-   $pending_net{$t->{net}{id}}=1;
-  }
-  for my$nid(keys%pending_net){
-   $out{$nid}++;my$nk=$nid.'_oldest_at';$out{$nk}=$c if$c&&(!$out{$nk}||$c<$out{$nk});
+ for my $t (@targets){
+  $out{by_target}{$t->{id}}={pending=>0,oldest_at=>0};
+  for my $key ($t->{metric},$t->{net}{id}){
+   $out{$key}=0;
+   $out{$key.'_oldest_at'}=0;
   }
  }
- \%out;
+ for my $item (@{$STATE{pending}}){
+  my $created=int($item->{created}||0);
+  my $repo=pending_item_repo($item);
+  $repo=$known{$repo} ? $repo : repository_source($item->{source}) ? '_unknown' : '_global';
+  my $bucket=$out{by_repo}{$repo};
+  $bucket->{events}++;
+  for my $row (\%out,$bucket){
+   $row->{oldest_at}=$created if $created && (!$row->{oldest_at} || $created<$row->{oldest_at});
+  }
+  # Routes are frozen at admission and revalidated on load. Reads must
+  # never change pending records or rebuild the registry per recipient.
+  my %keys;
+  my ($done,$left)=(0,0);
+  for my $id (@{$item->{targets}||[]}){
+   my $t=$target{$id} or next;
+   if($item->{delivered}{$id}){ $done++; next }
+   $left++;
+   my $row=$out{by_target}{$id};
+   $row->{pending}++;
+   $row->{oldest_at}=$created if $created && (!$row->{oldest_at} || $created<$row->{oldest_at});
+   $keys{$t->{net}{id}}=$keys{$t->{metric}}=1;
+  }
+  $out{partial_events}++ if $done && $left;
+  $out{obligations}+=$left;
+  $bucket->{obligations}+=$left;
+  for my $key (keys %keys){
+   $out{$key}++;
+   my $old=$key.'_oldest_at';
+   $out{$old}=$created if $created && (!$out{$old} || $created<$out{$old});
+  }
+ }
+ for my $row (\%out,values %{$out{by_target}},values %{$out{by_repo}}){
+  $row->{oldest_seconds}=queue_age_seconds($row->{oldest_at},$now);
+  $row->{overdue}=($CFG{health_queue_age} && $row->{oldest_seconds}>=$CFG{health_queue_age})?1:0;
+ }
+ return \%out;
 }
 sub mark_source_sent {
  my($item)=@_;return if$item->{counted};$item->{counted}=1;
@@ -2246,12 +2452,21 @@ sub mark_source_sent {
 }
 sub drop_queue_for_space {
  return 0 unless@{$STATE{pending}}>=MAX_PENDING;
- my$idx=-1;
- for my$i(0..$#{$STATE{pending}}){
-  my$item=$STATE{pending}[$i];my$delivered=scalar keys%{$item->{delivered}||{}};
-  if($delivered){$idx=$i;$STATS{queue_partial_dropped}++;last}
+ # A live receipt must survive until rejection or confirmation. Among
+ # eligible records keep the historical partial-first, then FIFO policy.
+ my %busy=map { ($_->{item_id}||'')=>1 } values %{$RUN{delivery_receipts}};
+ my $idx;
+ for my $i (0..$#{$STATE{pending}}){
+  my $item=$STATE{pending}[$i];
+  next if $busy{$item->{id}||''};
+  $idx //= $i;
+  if(grep { $_ } values %{$item->{delivered}||{}}){
+   $idx=$i;
+   $STATS{queue_partial_dropped}++;
+   last;
+  }
  }
- $idx=0 if$idx<0;
+ return 0 unless defined $idx;
  my$gone=$STATE{pending}[$idx];note_broadcast_dropped($gone);
  splice@{$STATE{pending}},$idx,1;$STATS{queue_dropped}++;1;
 }
@@ -2265,7 +2480,13 @@ sub enqueue {
   record_broadcast_enqueue($item);my$h=broadcast_history_entry($item->{id});$h->{status}='filtered';
   save_state()unless$defer;return 1;
  }
- drop_queue_for_space();
+ if(@{$STATE{pending}}>=MAX_PENDING && !drop_queue_for_space()){
+  record_broadcast_enqueue($item);
+  note_broadcast_dropped($item);
+  $STATS{queue_dropped}++;
+  save_state() unless $defer;
+  return 0;
+ }
  push@{$STATE{pending}},$item;record_broadcast_enqueue($item);$STATS{broadcast_enqueued}++;
  save_state()unless$defer;1;
 }
@@ -2279,7 +2500,13 @@ sub drain_queue {
    my$idx=($start+$off)%scalar(@channels);my$ch=$channels[$idx];next unless$ch->{joined};next if$ch->{startup_pending_until};next if($ch->{send_retry_at}||0)>time;
    my$tid=delivery_target_id($net,$ch->{name});
    next if delivery_receipt($tid);
-   my($item)=grep{my%w=map{($_=>1)}item_target_ids($_);$w{$tid}&&!$_->{delivered}{$tid}}@{$STATE{pending}};
+   my $item;
+   for my $candidate (@{$STATE{pending}}){
+    next if $candidate->{delivered}{$tid};
+    next unless grep { $_ eq $tid } @{$candidate->{targets}||[]};
+    $item=$candidate;
+    last;
+   }
    next unless$item;
    $STATS{broadcast_delivery_attempts}++;
    my$plain=$ch->{plain_only}?1:0;
@@ -2301,7 +2528,7 @@ sub settle_irc_deliveries {
   my$done=int($at);$item->{delivered}{$tid}=$done;note_broadcast_delivery($item,$tid,$done);mark_source_sent($item);
   my$c=channel_config($target->{net},$target->{channel});if($c){$c->{send_error}='';$c->{send_retry_at}=0}
   $STATS{'irc_'.$target->{net}{id}.'_sent'}++ if exists$STATS{'irc_'.$target->{net}{id}.'_sent'};
-  my$mk=target_metric_key($target->{net},$target->{channel});$STATS{'irc_'.$mk.'_sent'}++ if exists$STATS{'irc_'.$mk.'_sent'};
+  my$mk=target_metric_key($target->{net},$target->{channel});$STATS{'irc_'.$mk.'_sent'}++ if $mk ne $target->{net}{id} && exists$STATS{'irc_'.$mk.'_sent'};
   $changed=1;
  }
  for my$net(enabled_nets()){
@@ -2321,6 +2548,13 @@ sub reject_irc_delivery {
  my($net,$numeric,$channel,$reason)=@_;return 0 unless$net;my$c=channel_config($net,$channel);return 0 unless$c;
  my$tid=delivery_target_id($net,$c->{name});my$r=delete$RUN{delivery_receipts}{$tid};my$startup=$c->{startup_pending_until}?1:0;
  $STATS{broadcast_delivery_failures}++ if$r;$STATS{irc_delivery_rejected}++;
+ if($numeric==442){
+  # ERR_NOTONCHANNEL requires membership recovery, not a formatting retry.
+  mark_channel_down($net,$channel,'IRC 442 not on channel');
+  $c->{send_error}='IRC 442 not on channel';$c->{send_retry_at}=0;
+  logmsg('WARN',"[$net->{label}] $channel not joined (442), scheduling JOIN");
+  return 1;
+ }
  my$was_plain=$r?($r->{plain}?1:0):$startup?($c->{startup_plain}?1:0):1;
  if($startup){$c->{startup_pending_until}=0;$c->{startup_sent}=0;$c->{startup_plain}=0;$net->{startup_sent}=0}
  my$why=clean($reason||'send rejected');
@@ -2340,6 +2574,10 @@ sub reject_irc_delivery {
 }
 sub irc_disconnect {
  my($net,$why)=@_;return unless$net;
+ return unless $net->{up} || $net->{socket};
+ $net->{disconnects}++;
+ reset_reconnect($net) if $CFG{reconnect_stable} && $net->{connected_at}
+   && time-$net->{connected_at}>=$CFG{reconnect_stable};
  my$uncertain=cancel_net_receipts($net);$STATS{broadcast_delivery_failures}+=$uncertain if$uncertain;
  logmsg('WARN',"[$net->{label}] IRC disconnected: $why")if$why;$net->{up}=0;
  for my$ch(net_channels($net)){$ch->{joined}=0;$ch->{startup_sent}=0;$ch->{startup_pending_until}=0;$ch->{join_error}=clean($why||'disconnected');$ch->{next_join}=0}
@@ -2373,10 +2611,10 @@ sub irc_connect {
   my@r=($net->{tls}&&(eval{$s->pending}||0)>0)?($s):$sel->can_read(1);next unless@r;
   my$c='';my$n=sysread($s,$c,8192);return close($s),0 unless defined$n&&$n>0;$buf.=$c;
   while($buf=~s/^(.*?\n)//s){
-   my$l=$1;$l=~s/[\r\n]+$//;
-   if($l=~/^PING\s+:(.*)$/){print{$s}encode('UTF-8',"PONG :$1\r\n");next}
+   my$l=$1;$l=~s/[\r\n]+$//;$l=~s/^@\S+\s+//;
+   if($l=~/^(?::\S+\s+)?PING\s+:?(.+)$/){print{$s}encode('UTF-8',"PONG :$1\r\n");next}
 
-   if($want_sasl&&$l=~/\sCAP\s+\S+\s+LS(?:\s+\*)?\s+:(.*)$/i){
+   if($want_sasl&&$l=~/^(?::\S+\s+)?CAP\s+\S+\s+LS(?:\s+\*)?\s+:(.*)$/i){
     my$caps=$1;
     if($caps=~/(?:^|\s)sasl(?:[=\s]|$)/i){print{$s}encode('UTF-8',"CAP REQ :sasl\r\n")}
     elsif($l!~/\sLS\s+\*\s+:/){
@@ -2385,16 +2623,16 @@ sub irc_connect {
     }
     next;
    }
-   if($want_sasl&&$l=~/\sCAP\s+\S+\s+ACK\s+:.*\bsasl\b/i){print{$s}encode('UTF-8',"AUTHENTICATE PLAIN\r\n");next}
+   if($want_sasl&&$l=~/^(?::\S+\s+)?CAP\s+\S+\s+ACK\s+:.*\bsasl\b/i){print{$s}encode('UTF-8',"AUTHENTICATE PLAIN\r\n");next}
    if($want_sasl&&$l=~/^AUTHENTICATE\s+\+$/i){print{$s}encode('UTF-8',"AUTHENTICATE $_\r\n") for sasl_plain_lines($net->{sasl_account},$net->{sasl_password});next}
-   if($want_sasl&&$l=~/\s903\s/){$net->{sasl_state}='ok';print{$s}encode('UTF-8',"CAP END\r\n");logmsg('INFO',"[$net->{label}] SASL authenticated as $net->{sasl_account}");next}
-   if($want_sasl&&$l=~/\s(?:904|905|906|907)\s/){
+   if($want_sasl&&$l=~/^(?::\S+\s+)?903\s/){$net->{sasl_state}='ok';print{$s}encode('UTF-8',"CAP END\r\n");logmsg('INFO',"[$net->{label}] SASL authenticated as $net->{sasl_account}");next}
+   if($want_sasl&&$l=~/^(?::\S+\s+)?(?:904|905|906|907)\s/){
     $net->{sasl_state}='failed';
     if($net->{require_sasl}){logmsg('WARN',"[$net->{label}] SASL authentication failed");close$s;return 0}
     print{$s}encode('UTF-8',"CAP END\r\n");next;
    }
 
-   if($l=~/\s001\s/&&!$join_sent){
+   if($l=~/^(?::\S+\s+)?001\s/&&!$join_sent){
     if($want_sasl&&$net->{require_sasl}&&$net->{sasl_state}ne'ok'){logmsg('WARN',"[$net->{label}] registration completed without required SASL");close$s;return 0}
     for my$ch(@channels){
      my$j=join_command($net,$ch);print{$s}encode('UTF-8',"$j\r\n") if$j ne'';
@@ -2402,9 +2640,7 @@ sub irc_connect {
     }
     $join_sent=1;
     if($net->{fast_registration}){
-     my$was_joined=$net->{last_join}?1:0;
-     $net->{socket}=$s;$net->{up}=1;$net->{buf}=$buf;$net->{next_send}=time;$net->{startup_sent}=0;$net->{last_join}=time;$net->{last_rx}=time;$net->{last_ping}=0;$net->{pong_deadline}=0;$net->{ping_token}='';$net->{send_cursor}=0;
-     reset_reconnect($net);$STATS{'irc_'.$net->{id}.'_reconnects'}++ if$was_joined&&exists$STATS{'irc_'.$net->{id}.'_reconnects'};
+     connection_ready($net,$s,$buf);
      logmsg('INFO',"[$net->{label}] IRC registered; joining ".join(',',map{$_->{name}}@channels)." asynchronously");return 1;
     }
     next;
@@ -2413,22 +2649,21 @@ sub irc_connect {
    if($join_sent&&$l=~/^:\Q$net->{nick}\E![^ ]+\s+JOIN\s+:?(\S+)$/i){
     my$ch=lc(clean($1));if($wanted{$ch}){$joined{$ch}=1;mark_channel_joined($net,$ch)}
    }
-   if($join_sent&&$l=~/\s366\s+\Q$net->{nick}\E\s+(\S+)\s+/i){
+   if($join_sent&&$l=~/^(?::\S+\s+)?366\s+\Q$net->{nick}\E\s+(\S+)\s+/i){
     my$ch=lc(clean($1));if($wanted{$ch}){$joined{$ch}=1;mark_channel_joined($net,$ch)}
    }
    if($join_sent&&keys(%joined)==keys(%wanted)){
-    my$was_joined=$net->{last_join}?1:0;
-    $net->{socket}=$s;$net->{up}=1;$net->{buf}='';$net->{next_send}=time;$net->{startup_sent}=0;$net->{last_join}=time;$net->{last_rx}=time;$net->{last_ping}=0;$net->{pong_deadline}=0;$net->{ping_token}='';$net->{send_cursor}=0;
-    reset_reconnect($net);$STATS{'irc_'.$net->{id}.'_reconnects'}++ if$was_joined&&exists$STATS{'irc_'.$net->{id}.'_reconnects'};
+    connection_ready($net,$s,$buf);
     logmsg('INFO',"[$net->{label}] IRC joined ".join(',',map{$_->{name}}@channels));return 1;
    }
 
-   if($join_sent&&$l=~/\s(?:403|405|471|473|474|475|477)\s+\Q$net->{nick}\E\s+(\S+)(?:\s|:)/i){
+   if($join_sent&&$l=~/^(?::\S+\s+)?(?:403|405|471|473|474|475|477)\s+\Q$net->{nick}\E\s+(\S+)(?:\s|:)/i){
     my$ch=clean($1);if($wanted{lc($ch)}){logmsg('WARN',"[$net->{label}] JOIN rejected for $ch");close$s;return 0}
    }
-   if($l=~/\s433\s/){logmsg('WARN',"[$net->{label}] nick $net->{nick} already in use");close$s;return 0}
-   if($l=~/\s(?:432|464|465)\s/){logmsg('WARN',"[$net->{label}] registration rejected");close$s;return 0}
+   if($l=~/^(?::\S+\s+)?433\s/){logmsg('WARN',"[$net->{label}] nick $net->{nick} already in use");close$s;return 0}
+   if($l=~/^(?::\S+\s+)?(?:432|464|465)\s/){logmsg('WARN',"[$net->{label}] registration rejected");close$s;return 0}
   }
+  if(length($buf)>16384){logmsg('WARN',"[$net->{label}] registration buffer limit");close $s;return 0}
  }
  logmsg('WARN',"[$net->{label}] IRC registration/JOIN timeout");close$s;0;
 }
@@ -2437,12 +2672,17 @@ sub read_irc {
  if($net->{buf}!~/\n/){
   my$c='';my$n=sysread($net->{socket},$c,8192);
   return irc_disconnect($net,'read error')unless defined$n;
-  return irc_disconnect($net,'connection closed')if$n==0;$net->{last_rx}=time;$net->{pong_deadline}=0;$net->{ping_token}='';$net->{buf}.=$c;
+  return irc_disconnect($net,'connection closed')if$n==0;$net->{last_rx}=time;$net->{buf}.=$c;
  }
  while($net->{buf}=~s/^(.*?\n)//s){
-  my$l=$1;$l=~s/[\r\n]+$//;
-  if($l=~/^PING\s+:(.*)$/){irc_raw($net,"PONG :$1");next}
-  if($l=~/^(?::\S+\s+)?PONG(?:\s+\S+)?\s+:?(.*)$/i){$net->{pong_deadline}=0;$net->{ping_token}='';next}
+  my$l=$1;$l=~s/[\r\n]+$//;$l=~s/^@\S+\s+//;
+  if($l=~/^(?::\S+\s+)?PING\s+:?(.+)$/){irc_raw($net,"PONG :$1");next}
+  if($l=~/^(?::\S+\s+)?PONG(?:\s+\S+)?\s+:?(\S+)\s*$/i){
+   if($net->{pong_deadline} && $1 eq $net->{ping_token}){
+    $net->{pong_deadline}=0;$net->{ping_token}='';$net->{last_pong_at}=time;
+   }else{ $net->{unexpected_pongs}++ }
+   next;
+  }
   if($l=~/^ERROR\s*:(.*)$/i){irc_disconnect($net,'server ERROR: '.clean($1));return}
 
   # Runtime channel membership is tracked independently. This is essential for
@@ -2454,14 +2694,14 @@ sub read_irc {
     logmsg('INFO',"[$net->{label}] IRC joined $ch") if$new;startup_announce($net);next;
    }
   }
-  if($l=~/\s366\s+\Q$net->{nick}\E\s+(\S+)\s+/i){
+  if($l=~/^(?::\S+\s+)?366\s+\Q$net->{nick}\E\s+(\S+)\s+/i){
    my$ch=clean($1);
    if(channel_config($net,$ch)){
     my$new=mark_channel_joined($net,$ch);$net->{last_join}=time;
     logmsg('INFO',"[$net->{label}] IRC joined $ch") if$new;startup_announce($net);next;
    }
   }
-  if($l=~/\s(403|405|471|473|474|475|477)\s+\Q$net->{nick}\E\s+(\S+)(?:\s|:)/i){
+  if($l=~/^(?::\S+\s+)?(403|405|471|473|474|475|477)\s+\Q$net->{nick}\E\s+(\S+)(?:\s|:)/i){
    my($num,$ch)=($1,clean($2));my$c=channel_config($net,$ch);
    if($c){
     $STATS{irc_join_rejects}++;mark_channel_down($net,$ch,"JOIN rejected $num");
@@ -2470,7 +2710,7 @@ sub read_irc {
     next;
    }
   }
-  if($l=~/\s(404|442)\s+\Q$net->{nick}\E\s+(\S+)\s*:?(.*)$/i){
+  if($l=~/^(?::\S+\s+)?(404|442)\s+\Q$net->{nick}\E\s+(\S+)\s*:?(.*)$/i){
    my($num,$ch,$why)=($1,clean($2),clean($3));
    if(channel_config($net,$ch)){reject_irc_delivery($net,$num,$ch,$why);next}
   }
@@ -2627,7 +2867,7 @@ sub command {
   return
  }
  if($cmd eq'pulse'||$cmd eq'now'){
-  my$t=traffic_summary_data();my$h=health_report();my$q=queue_snapshot();my@bt=broadcast_target_snapshot();my$joined=scalar grep{$_->{joined}}@bt;
+  my$t=traffic_summary_data();my$h=health_report();my$q=queue_snapshot();my@bt=broadcast_target_snapshot($q);my$joined=scalar grep{$_->{joined}}@bt;
   my$ct=traffic_recent_trend('clones');my$vt=traffic_recent_trend('views');
   irc_msg($net,$r,icon('github').' '.paint(11,bold('Repository pulse')).$s.paint($h->{status}eq'ok'?3:8,uc($h->{status})).$s.
    'CI health '.paint(current_ci_health_failure_count()?4:3,current_ci_health_failure_count()).' / branch '.paint(current_ci_branch_failure_count()?8:3,current_ci_branch_failure_count()).' / running '.paint(current_ci_running_count()?8:3,current_ci_running_count()).$s.
@@ -2669,7 +2909,7 @@ sub command {
   return
  }
  if($cmd eq'problems'){
-  my$h=health_report();my@f=current_ci_health_failures();my$q=queue_snapshot();my@bt=broadcast_target_snapshot();my@p=@{$h->{issues}||[]};
+  my$h=health_report();my@f=current_ci_health_failures();my$q=queue_snapshot();my@bt=broadcast_target_snapshot($q);my@p=@{$h->{issues}||[]};
   push@p,scalar(@f).' health-impacting CI failure'.(@f==1?'':'s') if@f;
   for my$b(@bt){push@p,$b->{label}.' '.$b->{channel}.' has '.$b->{pending}.' pending' if$b->{pending}}
   if(!@p){irc_msg($net,$r,icon('health').' '.paint(3,bold('Problems')).$s.'none · everything currently looks healthy');return}
@@ -2779,8 +3019,8 @@ sub command {
  }
  if($cmd eq'queue'){
   my$q=queue_snapshot();my$old=$q->{oldest_at}?age($q->{oldest_at}):'none';
-  irc_msg($net,$r,icon('queue').' '.paint(11,bold('Delivery queue')).$s.'total '.paint($q->{total}?8:3,$q->{total}).$s.'oldest '.paint(14,$old).$s.'dropped '.paint($STATS{queue_dropped}?4:3,$STATS{queue_dropped}).' / partial '.paint(14,$STATS{queue_partial_dropped}));
-  my@parts;for my$t(enabled_targets()){my$m=$t->{metric};my$c=channel_config($t->{net},$t->{channel});my$st=$c&&$c->{joined}?paint(3,'ON'):$t->{net}{up}?paint(8,'WAIT'):paint(4,'OFF');push@parts,$t->{net}{label}.' '.paint(10,$t->{channel}).' '.$st.' pending '.paint($q->{$m}?8:3,int($q->{$m}||0)).' oldest '.paint(14,$q->{$m.'_oldest_at'}?age($q->{$m.'_oldest_at'}):'none')}
+  irc_msg($net,$r,icon('queue').' '.paint(11,bold('Delivery queue')).$s.'total '.paint($q->{total}?8:3,$q->{total}).$s.'oldest '.paint(14,$old).$s.'remaining '.$q->{obligations}.$s.'partial events '.$q->{partial_events}.$s.'dropped '.paint($STATS{queue_dropped}?4:3,$STATS{queue_dropped}).' / partial '.paint(14,$STATS{queue_partial_dropped}));
+  my@parts;for my$t(enabled_targets()){my$row=$q->{by_target}{$t->{id}};my$c=channel_config($t->{net},$t->{channel});my$st=$c&&$c->{joined}?paint(3,'ON'):$t->{net}{up}?paint(8,'WAIT'):paint(4,'OFF');push@parts,$t->{net}{label}.' '.paint(10,$t->{channel}).' '.$st.' pending '.paint($row->{pending}?8:3,$row->{pending}).' oldest '.paint($row->{overdue}?4:14,$row->{oldest_at}?age($row->{oldest_at}):'none')}
   while(@parts){irc_msg($net,$r,join($s,splice(@parts,0,2)))}
   return
  }
@@ -2820,7 +3060,7 @@ sub command {
   irc_msg($net,$r,icon('stats').' '.paint(11,bold('Top paths · 14d')).$s.join($s,map{paint(10,irc_short($_->{path}||'/',55)).' '.int($_->{count}||0).' / '.int($_->{uniques}||0).' unique'}@x));return
  }
  if($cmd eq'broadcast'){
-  my@b=broadcast_target_snapshot();my$q=queue_snapshot();
+  my$q=queue_snapshot();my@b=broadcast_target_snapshot($q);
   irc_msg($net,$r,icon('events').' '.paint(11,bold('Broadcast fan-out')).$s.
    'targets '.paint(10,scalar(@b)).$s.'queued events '.paint($q->{total}?8:3,$q->{total}).$s.
    'enqueued '.paint(10,$STATS{broadcast_enqueued}).' / complete '.paint(3,$STATS{broadcast_completed}).$s.
@@ -3009,6 +3249,13 @@ sub health_report {
   push@issues,"$x->{name} Actions $x->{actions}"if$CFG{actions_enabled}&&$x->{actions}=~/^(?:error|limited)$/;
  }
  my$r=rss_state();push@issues,"RSS $r" if$CFG{rss_enabled}&&$r eq'error';
+ if($CFG{health_queue_age}){
+  my $now=int(time);
+  # Stable wording keeps the alert debounce key independent of elapsed time.
+  push @issues,'queue age threshold reached' if grep {
+   queue_age_seconds($_->{created},$now)>=$CFG{health_queue_age}
+  } @{$STATE{pending}};
+ }
  push@issues,'queue high '.scalar(@{$STATE{pending}}).'/'.MAX_PENDING if@{$STATE{pending}}>=$CFG{health_queue_warn};
  +{status=>@issues?'degraded':'ok',issues=>\@issues};
 }
@@ -3123,8 +3370,9 @@ const repositorySignal=row=>{
   if(!row)return{state:'warn',text:'collecting repository state'};
   const signals=[row.events,row.actions,row.traffic].map(x=>String(x||'waiting').toLowerCase());
   const active=signals.filter(x=>!['off','disabled'].includes(x));
-  const state=active.some(x=>['error','offline','bad'].includes(x))?'bad':
-    active.some(x=>!['online','live','ok','ready','stable'].includes(x))?'warn':active.length?'ok':'off';
+  const failed=num(row.ci_health_failures)>0||active.some(x=>['error','offline','bad'].includes(x));
+  const caution=num(row.ci_branch_failures)>0||active.some(x=>!['online','live','ok','ready','stable'].includes(x));
+  const state=failed?'bad':caution?'warn':active.length?'ok':'off';
   return{state,text:`Events ${upper(row.events||'waiting')} · CI ${upper(row.actions||'waiting')} · Traffic ${upper(row.traffic||'waiting')}`};
 };
 function syncRepositoryControls(d,wanted){
@@ -3182,6 +3430,8 @@ function syncRepositorySelector(d){
 const setLive=(state,detail)=>{
   const el=$('live-badge');if(!el)return;
   el.textContent=detail;el.className=state;
+  $('live-wrap').dataset.state=state;
+  $('live-wrap').title=detail+(lastSuccess?' · Last success '+new Date(lastSuccess).toLocaleTimeString():'');
 };
 
 let chartRange=14;
@@ -3190,9 +3440,10 @@ const svgNS='http://www.w3.org/2000/svg';
 const svgEl=(name,attrs={})=>{const n=document.createElementNS(svgNS,name);Object.entries(attrs).forEach(([k,v])=>n.setAttribute(k,v));return n};
 function chartRows(d){const rows=Array.isArray(d.github_traffic?.daily)?d.github_traffic.daily:[];return rows.slice(-Math.max(1,chartRange))}
 function renderChart(d){
-  const svg=$('traffic-chart');if(!svg)return;const rows=chartRows(d);svg.replaceChildren();
+  $('chart-tooltip').style.display='none';
+  const svg=$('traffic-chart');if(!svg)return;const rows=chartRows(d);svg.textContent="";
   if(!rows.length){const t=svgEl('text',{x:'50%',y:'50%','text-anchor':'middle',class:'chart-axis'});t.textContent='No traffic data';svg.appendChild(t);return}
-  const W=1000,H=238,pad={l:42,r:18,t:10,b:28},iw=W-pad.l-pad.r,ih=H-pad.t-pad.b;
+  const W=Math.max(250,Math.round(svg.getBoundingClientRect().width)||1000),H=238,pad={l:42,r:18,t:10,b:28},iw=W-pad.l-pad.r,ih=H-pad.t-pad.b;
   svg.setAttribute('viewBox',`0 0 ${W} ${H}`);
   const maxY=Math.max(1,...rows.flatMap(x=>[num(x.clones),num(x.views)]));
   const x=i=>pad.l+(rows.length===1?iw/2:iw*i/(rows.length-1));const y=v=>pad.t+ih-(num(v)/maxY)*ih;
@@ -3202,16 +3453,17 @@ function renderChart(d){
   for(let i=0;i<=4;i++){const yy=pad.t+ih*i/4;svg.appendChild(svgEl('line',{x1:pad.l,y1:yy,x2:W-pad.r,y2:yy,class:'chart-grid'}));const label=svgEl('text',{x:pad.l-8,y:yy+3,'text-anchor':'end',class:'chart-axis'});label.textContent=Math.round(maxY*(1-i/4));svg.appendChild(label)}
   const points=field=>rows.map((r,i)=>[x(i),y(r[field])]);const path=pts=>pts.map((q,i)=>(i?'L':'M')+q[0].toFixed(1)+' '+q[1].toFixed(1)).join(' ');const area=pts=>`${path(pts)} L ${pts[pts.length-1][0].toFixed(1)} ${(pad.t+ih).toFixed(1)} L ${pts[0][0].toFixed(1)} ${(pad.t+ih).toFixed(1)} Z`;
   const cp=points('clones'),vp=points('views');svg.appendChild(svgEl('path',{d:area(cp),class:'chart-area-clones'}));svg.appendChild(svgEl('path',{d:area(vp),class:'chart-area-views'}));svg.appendChild(svgEl('path',{d:path(cp),class:'chart-line-clones'}));svg.appendChild(svgEl('path',{d:path(vp),class:'chart-line-views'}));
-  const tip=$('chart-tooltip');const showTip=(ev,row)=>{if(!tip)return;tip.innerHTML=`<b>${esc(row.date||'')}</b><br>Clones ${num(row.clones)} · unique ${num(row.clone_uniques)}<br>Views ${num(row.views)} · unique ${num(row.view_uniques)}`;tip.style.display='block';tip.style.left=`${ev.clientX+12}px`;tip.style.top=`${ev.clientY+12}px`};const hideTip=()=>{if(tip)tip.style.display='none'};
-  rows.forEach((row,i)=>{const hit=svgEl('rect',{x:x(i)-Math.max(8,iw/rows.length/2),y:pad.t,width:Math.max(16,iw/rows.length),height:ih,fill:'transparent'});hit.addEventListener('mousemove',ev=>showTip(ev,row));hit.addEventListener('mouseleave',hideTip);svg.appendChild(hit);svg.append(svgEl('circle',{cx:x(i),cy:y(row.clones),r:3,fill:'#5794f2',class:'chart-dot'}),svgEl('circle',{cx:x(i),cy:y(row.views),r:3,fill:'#56d2c9',class:'chart-dot'}));if(i===0||i===rows.length-1||rows.length<=7){const label=svgEl('text',{x:x(i),y:H-7,'text-anchor':i===0?'start':i===rows.length-1?'end':'middle',class:'chart-axis'});label.textContent=String(row.date||'').slice(5);svg.appendChild(label)}});
+  const tip=$('chart-tooltip');const showTip=(ev,row)=>{if(!tip)return;tip.innerHTML=`<b>${esc(row.date||'')}</b><br>Clones ${num(row.clones)} · unique ${num(row.clone_uniques)}<br>Views ${num(row.views)} · unique ${num(row.view_uniques)}`;placeTooltip(tip,ev)};const hideTip=()=>{if(tip)tip.style.display='none'};
+  rows.forEach((row,i)=>{const hit=dayHit(i,rows,x,pad,iw,ih);hit.addEventListener('mousemove',ev=>showTip(ev,row));hit.addEventListener('mouseleave',hideTip);svg.appendChild(hit);svg.append(svgEl('circle',{cx:x(i),cy:y(row.clones),r:3,fill:'#5794f2',class:'chart-dot'}),svgEl('circle',{cx:x(i),cy:y(row.views),r:3,fill:'#56d2c9',class:'chart-dot'}));if(i===0||i===rows.length-1||(rows.length<=7&&iw>=rows.length*54)){const label=svgEl('text',{x:x(i),y:H-7,'text-anchor':i===0?'start':i===rows.length-1?'end':'middle',class:'chart-axis'});label.textContent=String(row.date||'').slice(5);svg.appendChild(label)}});
   const retained=num(d.github_traffic?.history?.days);txt('chart-updated',`updated ${d.last_traffic_ok?rel(d.last_traffic_ok):'never'} · ${retained}d retained · UTC`);
 }
 
 function renderUniqueChart(d){
+  $('unique-chart-tooltip').style.display='none';
   const svg=$('unique-chart');if(!svg)return;
-  const rows=chartRows(d);svg.replaceChildren();
+  const rows=chartRows(d);svg.textContent="";
   if(!rows.length){const t=svgEl('text',{x:'50%',y:'50%','text-anchor':'middle',class:'chart-axis'});t.textContent='No unique audience data';svg.appendChild(t);return}
-  const W=600,H=238,pad={l:36,r:14,t:10,b:28},iw=W-pad.l-pad.r,ih=H-pad.t-pad.b;
+  const W=Math.max(250,Math.round(svg.getBoundingClientRect().width)||600),H=238,pad={l:36,r:14,t:10,b:28},iw=W-pad.l-pad.r,ih=H-pad.t-pad.b;
   svg.setAttribute('viewBox',`0 0 ${W} ${H}`);
   const maxY=Math.max(1,...rows.flatMap(x=>[num(x.clone_uniques),num(x.view_uniques)]));
   const x=i=>pad.l+(rows.length===1?iw/2:iw*i/(rows.length-1));
@@ -3240,17 +3492,17 @@ function renderUniqueChart(d){
   const showTip=(ev,row)=>{
     if(!tip)return;
     tip.innerHTML=`<b>${esc(row.date||'')}</b><br>Unique cloners ${num(row.clone_uniques)}<br>Unique visitors ${num(row.view_uniques)}<br><span style="color:#8d95a3">GitHub aggregate uniques · no raw IPs</span>`;
-    tip.style.display='block';tip.style.left=`${ev.clientX+12}px`;tip.style.top=`${ev.clientY+12}px`;
+    placeTooltip(tip,ev);
   };
   const hideTip=()=>{if(tip)tip.style.display='none'};
   rows.forEach((row,i)=>{
-    const hit=svgEl('rect',{x:x(i)-Math.max(7,iw/rows.length/2),y:pad.t,width:Math.max(14,iw/rows.length),height:ih,fill:'transparent'});
+    const hit=dayHit(i,rows,x,pad,iw,ih);
     hit.addEventListener('mousemove',ev=>showTip(ev,row));hit.addEventListener('mouseleave',hideTip);svg.appendChild(hit);
     svg.append(
       svgEl('circle',{cx:x(i),cy:y(row.clone_uniques),r:3,fill:'#b877d9',class:'chart-dot'}),
       svgEl('circle',{cx:x(i),cy:y(row.view_uniques),r:3,fill:'#73bf69',class:'chart-dot'})
     );
-    if(i===0||i===rows.length-1||rows.length<=7){
+    if(i===0||i===rows.length-1||(rows.length<=7&&iw>=rows.length*54)){
       const label=svgEl('text',{x:x(i),y:H-7,'text-anchor':i===0?'start':i===rows.length-1?'end':'middle',class:'chart-axis'});
       label.textContent=String(row.date||'').slice(5);svg.appendChild(label);
     }
@@ -3349,11 +3601,15 @@ function renderRuntime(d){
     pill('State',upper(st.primary||'?'),st.primary==='ok'?'ok':'warn')+
     pill('Uptime',d.uptime||'?','')
   );
-  txt('runtime-detail',`oldest ${q.oldest_at?rel(q.oldest_at):'none'} · backup ${st.backup||'?'} · history ${num(d.history_count)}`);
+  txt('runtime-detail',`${num(q.obligations)} remaining · ${num(q.partial_events)} partial · oldest ${q.oldest_at?rel(q.oldest_at):'none'} · backup ${st.backup||'?'} · history ${num(d.history_count)}`);
 }
 
 function renderBroadcast(d){
-  const b=d.broadcast||{},targets=b.targets||[];html('broadcast-targets',targets.map(t=>{const state=t.joined?'ON':t.online?'WAIT':'OFF',cls=t.joined?'ok':t.online?'warn':'bad';return `<div class="audit-target"><strong>${esc(t.label)} · ${esc(t.channel)} <span class="${cls}">${state}</span></strong><small>sent ${num(t.sent)} · pending ${num(t.pending)} · last ${t.last_at?rel(t.last_at):'never'}</small></div>`}).join(''));
+  const groups=Object.entries((d.queue_detail||{}).by_repo||{})
+    .filter(([,row])=>row.events).sort(([a],[b])=>a<b?-1:a>b?1:0)
+    .map(([name,row])=>name+' · '+num(row.events)+' events / '+num(row.obligations)+' remaining'+(row.overdue?' (overdue)':''));
+  txt('queue-groups',groups.join(' | '));
+  const b=d.broadcast||{},targets=b.targets||[];html('broadcast-targets',targets.map(t=>{const state=t.joined?'ON':t.online?'WAIT':'OFF',cls=t.joined?'ok':t.online?'warn':'bad';return `<div class="audit-target"><strong>${esc(t.label)} · ${esc(t.channel)} <span class="${cls}">${state}</span></strong><small>sent ${num(t.sent)} · pending ${num(t.pending)} · oldest ${t.oldest_at?rel(t.oldest_at):'none'}${t.overdue?' (overdue)':''} · last ${t.last_at?rel(t.last_at):'never'}</small></div>`}).join(''));
   const recent=(b.recent||[])[0];if(recent){const vals=Object.values(recent.targets||{}),total=vals.length,done=vals.filter(Boolean).length;html('broadcast-recent',`Latest fan-out · ${esc(recent.id||'?')} · <b class="${done===total?'ok':'warn'}">${done}/${total} delivered</b> · ${linkify(recent.text||'')}`)}else html('broadcast-recent','No broadcast audit yet.');
 }
 
@@ -3372,13 +3628,300 @@ function renderTraffic(d){
   // v0.25 renders traffic through stat, chart, referrer and content panels.
 }
 
+let destination=null,pinnedDay='';
+function jumpTo(id){
+  const node=$(id);
+  if(!node)return;
+  node.tabIndex=-1;
+  node.focus({preventScroll:true});
+  node.scrollIntoView({block:'start'});
+}
+let alertKind='';
+$('alert-types').addEventListener('click',ev=>{
+  const btn=ev.target.closest('[data-kind]');
+  if(!btn||!lastDashboard)return;
+  alertKind=btn.dataset.kind;
+  $('alert-items').scrollTop=0;
+  renderFleet(lastDashboard);
+});
+function renderAlerts(rows,targets){
+  const alerts=[];
+  for(const t of targets){
+    if(t.joined&&!t.delivery_error&&!num(t.overdue))continue;
+    const details=[t.delivery_error?'Delivery rejected':!t.online?'Disconnected':!t.joined?'Not joined':'Delivery delayed'];
+    if(num(t.pending))details.push(num(t.pending)+' pending');
+    if(num(t.oldest_seconds))details.push('oldest '+duration(t.oldest_seconds));
+    alerts.push({kind:'IRC',name:(t.label||t.network)+' · '+t.channel,detail:details.join(' · '),dest:'broadcast-targets'});
+  }
+  for(const {r,q} of rows){
+    const ci=num(r.ci_failures),late=num(q.overdue);
+    const errors=['events','actions','traffic'].filter(k=>['error','bad','offline','limited','needs_token'].includes(String(r[k]).toLowerCase()));
+    const add=(kind,detail,dest)=>alerts.push({kind,name:r.name,detail,repo:r.name,dest});
+    if(ci)add('CI',ci+' failed · '+num(r.ci_health_failures)+' affecting health','ci-panel');
+    if(late)add('QUEUE',late+' overdue','broadcast-targets');
+    if(errors.length)add('API',errors.map(k=>k+' '+String(r[k]).replace(/_/g,' ')).join(' · '),'overview');
+  }
+  $('alert-panel').hidden=!alerts.length;
+  const tabs=$('alert-types');
+  const counts=new Map();
+  for(const a of alerts)counts.set(a.kind,(counts.get(a.kind)||0)+1);
+  if(!counts.has(alertKind))alertKind='';
+  tabs.hidden=counts.size<2;
+  for(const button of tabs.children){
+    const kind=button.dataset.kind;
+    const count=kind?counts.get(kind):alerts.length;
+    button.hidden=!count;
+    button.setAttribute('aria-pressed',String(kind===alertKind));
+    button.textContent=(kind||'All')+' · '+(count||0);
+  }
+  const visible=alerts.filter(a=>!alertKind||a.kind===alertKind);
+  txt('alert-count',(alertKind?visible.length+' / ':'')+alerts.length+(alerts.length===1?' alert':' alerts'));
+  const focus=document.activeElement?.dataset?.case;
+  html('alert-items',visible.map(x=>'<button type="button" class="alert-item" data-case="'+esc(x.kind+' '+x.name)+'" data-dest="'+x.dest+'" data-project="'+esc(x.repo||'')+'">'+
+    '<span>'+x.kind+'</span><strong>'+esc(x.name)+'</strong><span>'+esc(x.detail)+'</span><b aria-hidden="true">→</b></button>').join(''));
+  if(focus&&document.activeElement===document.body){
+    const next=Array.from($('alert-items').children).find(el=>el.dataset.case===focus);
+    (next||$('open-review')).focus({preventScroll:true});
+  }
+}
+function inspectDay(d){
+  const rows=chartRows(d);
+  $('day-inspector').hidden=!rows.length;
+  if(!rows.length)return;
+  let index=rows.findIndex(x=>x.date===pinnedDay);
+  if(index<0){index=rows.length-1;pinnedDay=''}
+  const day=rows[index],slider=$('day-slider');
+  slider.max=rows.length-1;slider.value=index;slider.disabled=rows.length<2;
+  slider.setAttribute('aria-valuetext',day.date+' UTC');
+  txt('inspected-date',day.date+' UTC');
+  $('day-latest').disabled=!pinnedDay;
+  for(const k of ['clones','clone_uniques','views','view_uniques']){
+    txt('day-'+k,day[k]==null?'—':String(num(day[k])));
+  }
+  for(const id of ['traffic-chart','unique-chart']){
+    const svg=$(id);
+    const hit=svg.querySelectorAll('rect')[index];
+    if(!hit)continue;
+    let line=svg.querySelector('.probe-line');
+    if(!line){line=svgEl('line',{class:'probe-line',y1:10,y2:210});svg.appendChild(line)}
+    line.setAttribute('x1',hit.getAttribute('data-center'));line.setAttribute('x2',hit.getAttribute('data-center'));
+  }
+}
+function pinDay(index){
+  if(!lastDashboard)return;
+  const row=chartRows(lastDashboard)[index];
+  if(!row)return;
+  pinnedDay=row.date;inspectDay(lastDashboard);
+}
+function placeTooltip(tip,ev){
+  tip.style.display='block';
+  tip.style.left=Math.max(6,Math.min(innerWidth-tip.offsetWidth-8,ev.clientX+12))+'px';
+  tip.style.top=Math.max(6,Math.min(innerHeight-tip.offsetHeight-8,ev.clientY+12))+'px';
+}
+function dayHit(i,rows,x,pad,iw,ih){
+  const step=iw/Math.max(1,rows.length-1);
+  const start=i===0?pad.l:x(i)-step/2;
+  const end=i===rows.length-1?pad.l+iw:x(i)+step/2;
+  const hit=svgEl('rect',{x:start,y:pad.t,width:end-start,height:ih,fill:'transparent','data-center':x(i)});
+  hit.addEventListener('click',()=>pinDay(i));
+  return hit;
+}
+function renderMap(d){
+  const key=selectedRepo.toLowerCase();
+  const targets=(d.broadcast?.targets||[]).filter(t=>
+    (t.repo_route?.repos||[]).some(name=>name.toLowerCase()===key));
+  const groups=new Map();
+  for(const t of targets){
+    if(!groups.has(t.network))groups.set(t.network,[]);
+    groups.get(t.network).push(t);
+  }
+  const networkRows=Array.from(groups.entries());
+  txt('map-count',targets.filter(t=>t.joined).length+' / '+targets.length+' joined');
+  txt('map-repo',selectedRepo);
+  const title=targets.map(t=>t.label+' '+t.channel+' · '+(t.joined?'joined':t.online?'not joined':'offline')).join('\n');
+  $('route-link').title=title||'No IRC targets for this repository';
+  $('route-link').setAttribute('aria-label','Show or hide channels. '+$('route-link').title);
+  html('channel-list',targets.map(t=>{
+    const tone=t.delivery_error||!t.online?'bad':!t.joined||num(t.overdue)?'warn':'ok';
+    const label=t.delivery_error?'Rejected':!t.online?'Offline':t.joined?'Joined':'Not joined';
+    return '<li><span>'+esc(t.label)+' · '+esc(t.channel)+'</span><b class="'+tone+'">'+label+(num(t.pending)?' · '+num(t.pending)+' pending':'')+'</b></li>';
+  }).join('')||'<li>No channels configured</li>');
+  const chart=$('route-map');
+  if(!targets.length){
+    chart._diagram=null;
+    html('route-map','<text x="220" y="95" text-anchor="middle" fill="#b3c5da">No IRC routes for this repository</text>');
+    return;
+  }
+  let diagram='<path d="M66 89H154" class="wire"/>';
+  let nodes='';
+  networkRows.forEach(([id,channels],i)=>{
+    const y=89+(i-(groups.size-1)/2)*58;
+    const count=channels.filter(t=>t.joined).length;
+    const tone=channels.some(t=>t.delivery_error)||!count?'#ff8b89':count<channels.length||channels.some(t=>num(t.overdue))?'#ffca73':'#50e2c0';
+    const curve='M210 89 C252 89 246 '+y+' 286 '+y;
+    diagram+='<g style="color:'+tone+'"><path class="wire" d="'+curve+'"/><path class="wire '+(count?'flow':'broken')+'" d="'+curve+'"/></g>';
+    nodes+='<g transform="translate(286 '+y+')" style="color:'+tone+'"><rect x="0" y="-19" width="148" height="38" rx="10" fill="#101e30" stroke="currentColor" stroke-opacity=".38"/><circle cx="0" r="4" fill="currentColor"/><text x="13" y="5" fill="#e0eafa">'+esc(channels[0].label||id)+'</text><text x="135" y="5" text-anchor="end" fill="currentColor">'+count+'/'+channels.length+'</text></g>';
+  });
+  diagram+='<g text-anchor="middle"><circle cx="44" cy="89" r="23" fill="#17283c" stroke="#6984a6"/><path d="M38 81v16m0-7q13 0 13-9" fill="none" stroke="#c7d6ef" stroke-width="2"/><g fill="#c7d6ef"><circle cx="38" cy="81" r="3"/><circle cx="38" cy="97" r="3"/><circle cx="51" cy="81" r="3"/></g><text x="44" y="134" fill="#c9d6ec">GitHub</text>'+
+    '<circle cx="182" cy="89" r="40" fill="#51e4c4" fill-opacity=".06" stroke="#51e4c4" stroke-opacity=".24"/><circle cx="182" cy="89" r="29" fill="#12363e" stroke="#54ebca"/><path d="M163 89h10l5-12 8 24 6-12h9" fill="none" stroke="#5bf6cf" stroke-linejoin="round" stroke-linecap="round" stroke-width="3"/><text x="182" y="145" fill="#d0eeea">GitWatch</text></g>';
+  const svg=diagram+nodes;
+  if(chart._diagram!==svg){chart.innerHTML=svg;chart._diagram=svg}
+}
+function renderSparks(d){
+  const rows=(d.github_traffic?.daily||[]).slice(-14);
+  for(const key of ['clones','clone_uniques','views','view_uniques']){
+    const el=$('trend-'+key);
+    if(rows.length<2||rows.some(r=>r[key]==null)){el.innerHTML='';continue}
+    const values=rows.map(r=>num(r[key])),max=Math.max(1,...values);
+    const points=values.map((v,i)=>[2+96*i/(values.length-1),34-30*v/max]);
+    const line=points.map(([x,y],i)=>(i?'L':'M')+x.toFixed(2)+' '+y.toFixed(2)).join('');
+    const fill='shade-'+key;
+    html(el.id,'<defs><linearGradient id="'+fill+'" x1="0" y1="0" x2="0" y2="1"><stop stop-color="currentColor" stop-opacity=".32"/><stop offset="1" stop-color="currentColor" stop-opacity="0"/></linearGradient></defs><path d="'+line+'V40H2Z" fill="url(#'+fill+')"/><path d="'+line+'" stroke="currentColor" stroke-width="2" stroke-linejoin="round" fill="none"/><circle cx="98" cy="'+points[points.length-1][1]+'" r="2" fill="currentColor"/>');
+  }
+}
+function toggleChannels(){
+  const show=$('channel-list').hidden;
+  $('channel-list').hidden=!show;
+  for(const id of ['route-link','map-toggle'])$(id).setAttribute('aria-expanded',String(show));
+  txt('map-toggle',show?'Channels −':'Channels ＋');
+}
+$('route-link').addEventListener('click',toggleChannels);
+$('map-toggle').addEventListener('click',toggleChannels);
+function toggleRail(show){
+  $('repo-rail').classList.toggle('expanded',show);
+  $('rail-toggle').setAttribute('aria-expanded',String(show));
+  if(show)$('repo-tabs').querySelector('.active')?.focus({preventScroll:true});
+}
+$('rail-toggle').addEventListener('click',()=>toggleRail(!$('repo-rail').classList.contains('expanded')));
+document.addEventListener('click',e=>{
+  if(!e.target.closest('#rail-toggle')&&$('repo-rail').classList.contains('expanded'))toggleRail(false);
+});
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape'&&$('repo-rail').classList.contains('expanded')){
+    toggleRail(false);$('rail-toggle').focus();
+  }
+});
+function placeLive(){
+  const parent=document.querySelector(innerWidth<=630?'.identity':'.toolbar-right');
+  if($('live-wrap').parentElement!==parent)parent.insertBefore($('live-wrap'),parent.querySelector('#refresh-now'));
+}
+placeLive();window.addEventListener('resize',placeLive);
+function highlightSection(){
+  const links=Array.from(document.querySelectorAll('.jump a'));
+  let active=links[0];
+  for(const link of links){
+    const target=$(link.hash.slice(1));
+    if(target&&target.offsetWidth&&target.getBoundingClientRect().top<=100)active=link;
+  }
+  if(innerHeight+scrollY>=document.documentElement.scrollHeight-4)active=links[links.length-1];
+  for(const link of links){
+    if(link===active)link.setAttribute('aria-current','location');
+    else link.removeAttribute('aria-current');
+  }
+}
+window.addEventListener('scroll',highlightSection,{passive:true});
+function renderOverview(d,rows){
+  const issues=Array.isArray(d.health?.issues)?d.health.issues:[];
+  const targets=d.broadcast?.targets||[];
+  const joined=targets.filter(t=>num(t.joined)>0).length;
+  const waiting=rows.filter(x=>x.attention);
+  const q=d.queue_detail||{};
+  const pending=num(q.obligations);
+  const overdue=targets.reduce((sum,t)=>sum+num(t.overdue),0);
+  const status=d.health?.status||'unknown';
+  function signal(id,value,note,level){
+    txt(id,value);txt(id+'-note',note);
+    $(id).closest('.signal').dataset.level=level;
+  }
+  signal('service-signal',upper(status),issues.length?issues.length+' reported issues':status==='ok'?'No reported issues':'Check diagnostics',stateClass(status));
+  signal('repos-signal',waiting.length+' / '+rows.length,waiting.length?waiting[0].r.name:'No review pending',waiting.length?'warn':'ok');
+  signal('irc-signal',targets.length?joined+' / '+targets.length:'None',targets.length?'Channels joined':'No targets configured',!targets.length?'off':joined===targets.length?'ok':'bad');
+  signal('queue-signal',pending+' pending',overdue?overdue+' overdue':pending?'Oldest '+(num(q.oldest_seconds)?duration(q.oldest_seconds):'<1s'):'Delivery queue clear',overdue?'bad':pending?'warn':'ok');
+  renderAlerts(rows,targets);
+  const box=$('issue-list');
+  box.hidden=!issues.length;
+  $('health-notes').hidden=!issues.length;
+  txt('health-count',issues.length===1?'Service · '+issues[0]:issues.length+' service messages · '+(issues[0]||''));
+  if(!issues.length)$('health-notes').open=false;
+  else if($('alert-panel').hidden&&!$('health-notes').dataset.seen)$('health-notes').open=true;
+  $('health-notes').dataset.seen=issues.length?'1':'';
+  html('issue-list',issues.map(issue=>'<li>'+esc(issue)+'</li>').join(''));
+  const traffic=d.github_traffic||{};
+  const at=num(d.last_traffic_ok||traffic.last_ok);
+  txt('traffic-age',at?'Last collection '+rel(at):'No successful collection yet');
+  if(!at && !(traffic.daily||[]).length){
+    for(const id of ['stat-clones','stat-clone-uniques','stat-views','stat-view-uniques'])txt(id,'—');
+    $('traffic-section').classList.add('unavailable');
+  }else $('traffic-section').classList.remove('unavailable');
+}
+function renderDays(d){
+  inspectDay(d);
+  const rows=chartRows(d);
+  txt('day-count',rows.length+' days available · '+chartRange+'d selected');
+  const cell=v=>v==null?'—':String(num(v));
+  html('daily-data',rows.slice().reverse().map(r=>
+    '<tr><th scope="row">'+esc(r.date)+'</th>'+
+    [r.clones,r.clone_uniques,r.views,r.view_uniques].map(v=>'<td>'+cell(v)+'</td>').join('')+'</tr>'
+  ).join('')||'<tr><td colspan="5">No daily samples</td></tr>');
+  document.querySelectorAll('.range-btn').forEach(b=>b.setAttribute('aria-pressed',String(num(b.dataset.range)===chartRange)));
+}
+function renderFleet(d){
+  const rows=(d.repositories||[]).map(r=>{
+    const q=d.queue_detail?.by_repo?.[r.name.toLowerCase()]||{};
+    const status=repositorySignal(r);
+    const attention=['bad','warn'].includes(status.state)||num(q.overdue)>0||num(r.ci_failures)>0;
+    return {r,q,status,attention};
+  });
+  rows.sort((a,b)=>Number(b.attention)-Number(a.attention)||num(b.q.overdue)-num(a.q.overdue)||num(b.r.ci_health_failures)-num(a.r.ci_health_failures));
+  renderOverview(d,rows);
+  const count=rows.filter(x=>x.attention).length;
+  txt('fleet-count',rows.length+' watched · '+count+' to review');
+  $('fleet-count').className=count?'warn':'muted';
+  const query=$('repo-filter').value.trim().toLowerCase();
+  const visible=rows.filter(x=>(!$('review-only').checked||x.attention)&&x.r.name.toLowerCase().includes(query));
+  const order=$('repo-order').value;
+  if(order==='name')visible.sort((a,b)=>a.r.name.localeCompare(b.r.name));
+  if(order==='queue')visible.sort((a,b)=>num(b.q.obligations)-num(a.q.obligations));
+  if(order==='ci')visible.sort((a,b)=>num(b.r.ci_failures)-num(a.r.ci_failures));
+  txt('repo-results',visible.length+' / '+rows.length);
+  const focus=document.activeElement?.dataset?.watch;
+  html('fleet-list',visible.map(({r,q,status})=>{
+    const selected=r.name.toLowerCase()===selectedRepo.toLowerCase();
+    return '<button type="button" class="watch" data-watch="'+esc(r.name)+'" aria-pressed="'+selected+'">'+
+      '<strong>'+esc(r.name)+'</strong><span class="'+status.state+'">'+esc(status.text)+'</span>'+
+      '<span class="'+(num(r.ci_failures)?'warn':'')+'">'+num(r.ci_running)+' running · '+num(r.ci_failures)+' failed</span>'+
+      '<span class="'+(num(q.overdue)?'bad':'')+'">'+num(q.obligations)+' pending'+(q.oldest_seconds?' · oldest '+duration(q.oldest_seconds):'')+
+      (num(q.overdue)?' · '+num(q.overdue)+' overdue':'')+'</span></button>';
+  }).join('')||'<p class="muted">No matching repositories</p>');
+  if(focus && document.activeElement===document.body){
+    const button=Array.from($('fleet-list').children).find(el=>el.dataset.watch===focus);
+    (button||$('review-only')).focus({preventScroll:true});
+  }
+}
+function renderOperations(d){
+  const g=d.github_rate||{},dup=d.deduplication||{};
+  const wait=num(g.blocked_until)-Date.now()/1000;
+  const budget=num(g.limit)>0&&Number.isFinite(Number(g.remaining))&&g.remaining!=null;
+  html('ops-list','<div><strong>GitHub API</strong>'+
+    (budget?'<p>'+num(g.remaining)+' / '+num(g.limit)+' remaining</p><meter aria-label="Remaining requests" max="'+num(g.limit)+'" value="'+num(g.remaining)+'"></meter>':'<p>Quota unknown</p>')+
+    (wait>0?'<p class="warn">Paused · '+duration(Math.ceil(wait))+' '+esc(g.reason)+'</p>':'')+
+    '<p>'+num(g.reserve_skips)+' reserve skips · '+num(g.scan_aborts)+' scans stopped</p></div>'+
+    '<div><strong>Duplicates suppressed</strong><p>'+num(dup.poll)+' poll · '+num(dup.actions)+' Actions</p><p>'+num(dup.ci_stale)+' stale CI updates ignored</p></div>'+
+    Object.entries(d.irc?.connections||{}).map(([name,c])=>
+      '<div><strong>'+esc(name)+'</strong> '+statusPill('IRC',d.irc[name]||'unknown')+
+      '<p>'+(num(c.reconnect_in_seconds)?'Retry in '+duration(c.reconnect_in_seconds):num(c.connected_seconds)?'Connected '+duration(c.connected_seconds):'No uptime yet')+
+      (c.pong_pending?' · awaiting PONG':'')+'</p><p>'+num(c.disconnects_total)+' disconnects · '+num(c.heartbeat_timeouts_total)+' timeouts</p></div>').join(''));
+}
 function renderActivity(d){
   txt('latest-source',upper(d.last_event_source||'event'));
   txt('latest-age',d.last_event_at?rel(d.last_event_at):'time unknown');
   html('latest-text',linkify(d.last_event_text||'No public activity cached yet'));
 
-  const rows=Array.isArray(d.recent_activity)?d.recent_activity:[];
-  html('recent-activity',rows.length?rows.map(x=>`<div class="history-row"><span class="source">${esc(upper(x.source||'event'))}</span> <span class="muted">${x.at?rel(x.at):'time unknown'}</span> ${linkify(x.text||'')}</div>`).join(''):'<div class="small">No activity history yet</div>');
+  const history=Array.isArray(d.recent_activity)?d.recent_activity:[];
+  const query=$('activity-filter').value.trim().toLowerCase();
+  const rows=history.filter(x=>!query||[x.source,x.text].join(' ').toLowerCase().includes(query));
+  txt('activity-count',rows.length+' / '+history.length);
+  html('recent-activity',rows.length?rows.map(x=>`<div class="history-row"><span class="source">${esc(upper(x.source||'event'))}</span> <span class="muted">${x.at?rel(x.at):'time unknown'}</span> ${linkify(x.text||'')}</div>`).join(''):'<div class="small">'+(query?'No matches':'No activity history yet')+'</div>');
 }
 
 function render(d){
@@ -3389,6 +3932,7 @@ function render(d){
   timeoutMs=Math.max(1000,num(cfg.timeout_seconds||4)*1000);
 
   txt('version-badge',`v${d.version||'?'}`);
+  document.body.classList.remove('repo-switching');
   syncRepositorySelector(d);
 
   const health=d.health?.status||'degraded';const hb=$('health-badge'),ht=$('health-text');if(hb){hb.className=health==='ok'?'ok':'warn';hb.textContent='●'}if(ht)ht.textContent=`HEALTH ${upper(health)}`
@@ -3404,23 +3948,37 @@ function render(d){
   renderCounters(d);
   renderTraffic(d);
   renderActivity(d);
+  renderFleet(d);
+  renderOperations(d);
+  renderMap(d);renderSparks(d);highlightSection();
+  renderDays(d);
 
-  document.body.classList.remove('repo-switching');
+  document.body.classList.remove('snapshot-old');
+  $('sync-note').hidden=true;
+  if(destination&&destination.repo===selectedRepo){
+    const dest=destination.id;destination=null;
+    jumpTo(dest);
+  }
   lastSuccess=Date.now();
   setLive('ok','LIVE · updated now');
 }
 
 function nextDelay(){
   const base=document.hidden?hiddenMs:pollMs;
-  return Math.min(30000,base*Math.max(1,2**Math.min(failures,3)));
+  return Math.min(Math.max(30000,base),base*Math.max(1,2**Math.min(failures,3)));
 }
 function schedule(){
   clearTimeout(timer);
   timer=setTimeout(refresh,nextDelay());
 }
+function reportDelay(message){
+  document.body.classList.add('snapshot-old');
+  txt('sync-note',selectedRepo+' · '+message+' · Automatic retry enabled');
+  $('sync-note').hidden=false;
+}
 async function refresh(){
   if(inFlight){schedule();return}
-  if(!navigator.onLine){setLive('warn','OFFLINE · waiting for network');schedule();return}
+  if(!navigator.onLine){reportDelay('Offline');setLive('warn','OFFLINE · waiting for network');schedule();return}
 
   const epoch=++requestEpoch;
   const requestedRepo=selectedRepo;
@@ -3441,12 +3999,24 @@ async function refresh(){
     const data=await res.json();
     if(epoch!==requestEpoch||requestedRepo!==selectedRepo)return;
     if(String(data.selected_repo||data.repo||'').toLowerCase()!==requestedRepo.toLowerCase())throw new Error('repository mismatch');
-    failures=0;
-    requestAnimationFrame(()=>render(data));
+    requestAnimationFrame(()=>{
+      if(epoch!==requestEpoch||requestedRepo!==selectedRepo||!navigator.onLine)return;
+      try{
+        if(!data.health||!Array.isArray(data.repositories)||!Array.isArray(data.broadcast?.targets))throw new Error();
+        render(data);
+        failures=0;
+        schedule();
+      }catch(_){
+        failures++;
+        reportDelay('Invalid dashboard response');
+        setLive('bad','STALE · invalid response');
+      }
+    });
   }catch(err){
     if(epoch!==requestEpoch)return;
     failures++;
     const stale=lastSuccess?` · last good ${Math.floor((Date.now()-lastSuccess)/1000)}s ago`:'';
+    reportDelay((lastDashboard?'Last snapshot':'Data unavailable')+stale);
     setLive('bad',`STALE · ${err.name==='AbortError'?'timeout':err.message}${stale}`);
   }finally{
     clearTimeout(killer);
@@ -3458,6 +4028,8 @@ function activateRepository(repo,push){
   const wanted=configuredRepository(repo)||$('repo-select')?.options[0]?.value||'';
   if(!wanted)return;
   const changed=wanted.toLowerCase()!==selectedRepo.toLowerCase();
+  alertKind='';
+  destination=null;pinnedDay='';
   selectedRepo=wanted;
   const select=$('repo-select');if(select)select.value=wanted;
   document.querySelectorAll('.repo-tab').forEach(button=>{
@@ -3471,15 +4043,98 @@ function activateRepository(repo,push){
   if(push&&changed)history.pushState({repo:wanted},'',repositoryPath(wanted));
   requestEpoch++;
   if(activeController)activeController.abort();
-  activeController=null;inFlight=false;lastDashboard=null;clearTimeout(timer);
+  activeController=null;inFlight=false;lastDashboard=null;lastSuccess=0;clearTimeout(timer);
   document.body.classList.add('repo-switching');
+  txt('sync-note','Loading '+wanted+'…');$('sync-note').hidden=false;
   txt('traffic-repo',wanted);txt('ci-repo',wanted);
   txt('repo-context-health','Loading repository context…');
   setLive('sync',`LIVE · loading ${wanted}…`);
   refresh();
 }
 
-document.addEventListener('click',ev=>{const btn=ev.target.closest('.range-btn');if(!btn)return;chartRange=Math.max(1,num(btn.dataset.range||14));document.querySelectorAll('.range-btn').forEach(x=>x.classList.toggle('active',x===btn));if(lastDashboard){renderChart(lastDashboard);renderUniqueChart(lastDashboard)}});
+const prefKey='gitwatch.dashboard.';
+function pref(key,value){
+  try{
+    if(value===undefined)return sessionStorage.getItem(prefKey+key);
+    sessionStorage.setItem(prefKey+key,String(value));
+  }catch(_){return null}
+}
+function setRange(value){
+  chartRange=[7,14,30,90].includes(Number(value))?Number(value):14;
+  document.querySelectorAll('.range-btn').forEach(x=>{
+    const active=Number(x.dataset.range)===chartRange;
+    x.classList.toggle('active',active);
+    x.setAttribute('aria-pressed',String(active));
+  });
+  if(lastDashboard){renderChart(lastDashboard);renderUniqueChart(lastDashboard);renderDays(lastDashboard)}
+}
+document.addEventListener('click',ev=>{
+  const btn=ev.target.closest('.range-btn');if(!btn)return;
+  setRange(btn.dataset.range);pref('range',chartRange);
+});
+function viewMode(ops){
+  document.body.classList.toggle('ops-only',ops);
+  $('view-ops').setAttribute('aria-pressed',String(ops));
+  $('view-full').setAttribute('aria-pressed',String(!ops));
+  highlightSection();
+  if(!ops && lastDashboard){renderChart(lastDashboard);renderUniqueChart(lastDashboard);inspectDay(lastDashboard)}
+}
+document.querySelectorAll('a[href="#runtime"]').forEach(link=>link.addEventListener('click',()=>{$('runtime').open=true}));
+setRange(pref('range'));
+viewMode(pref('mode')==='ops');
+for(const mode of ['ops','full']){
+  $('view-'+mode).addEventListener('click',()=>{viewMode(mode==='ops');pref('mode',mode)});
+}
+document.addEventListener('keydown',e=>{
+  if(e.key!=='/'||e.defaultPrevented||e.ctrlKey||e.altKey||e.metaKey||e.isComposing)return;
+  if(e.target.closest?.('input,textarea,select,[contenteditable]'))return;
+  e.preventDefault();
+  $('overview').open=true;
+  $('repo-filter').focus();$('repo-filter').select();
+});
+$('open-review').addEventListener('click',()=>{
+  $('overview').open=true;
+  $('repo-filter').value='';
+  $('review-only').checked=true;
+  if(lastDashboard)renderFleet(lastDashboard);
+  $('review-only').focus({preventScroll:true});
+  $('overview').scrollIntoView({block:'start'});
+});
+$('day-slider').addEventListener('input',ev=>pinDay(Number(ev.target.value)));
+$('day-latest').addEventListener('click',()=>{pinnedDay='';if(lastDashboard)inspectDay(lastDashboard)});
+$('repo-filter').addEventListener('input',()=>{if(lastDashboard)renderFleet(lastDashboard)});
+$('repo-order').addEventListener('change',()=>{if(lastDashboard)renderFleet(lastDashboard)});
+$('reset-repos').addEventListener('click',()=>{
+  $('repo-filter').value='';$('review-only').checked=false;$('repo-order').value='review';
+  if(lastDashboard)renderFleet(lastDashboard);
+});
+$('alert-items').addEventListener('click',ev=>{
+  const button=ev.target.closest('[data-dest]');
+  if(!button||!lastDashboard)return;
+  const repo=button.dataset.project,id=button.dataset.dest;
+  if(id==='overview'){
+    $('overview').open=true;$('repo-filter').value=repo;$('review-only').checked=false;
+    renderFleet(lastDashboard);
+  }
+  if(repo&&repo!==selectedRepo){activateRepository(repo,true);destination={repo,id}}
+  else jumpTo(id);
+});
+$('refresh-now').addEventListener('click',refresh);
+$('fleet-list').addEventListener('click',ev=>{
+  const button=ev.target.closest('[data-watch]');
+  if(button && button.dataset.watch!==selectedRepo)activateRepository(button.dataset.watch,true);
+});
+$('review-only').addEventListener('change',()=>{if(lastDashboard)renderFleet(lastDashboard)});
+$('activity-filter').addEventListener('input',()=>{if(lastDashboard)renderActivity(lastDashboard)});
+$('clear-filter').addEventListener('click',()=>{
+  $('activity-filter').value='';$('activity-filter').focus();
+  if(lastDashboard)renderActivity(lastDashboard);
+});
+let resizeTimer;
+window.addEventListener('resize',()=>{
+  clearTimeout(resizeTimer);
+  resizeTimer=setTimeout(()=>{if(lastDashboard){renderChart(lastDashboard);renderUniqueChart(lastDashboard);inspectDay(lastDashboard)}},120);
+});
 const repoSelect=$('repo-select');if(repoSelect)repoSelect.addEventListener('change',()=>activateRepository(repoSelect.value,true));
 const repoTabs=$('repo-tabs');if(repoTabs)repoTabs.addEventListener('click',ev=>{const button=ev.target.closest('.repo-tab');if(button)activateRepository(button.dataset.repo,true)});
 window.addEventListener('popstate',()=>activateRepository(repositoryFromLocation(),false));
@@ -3488,7 +4143,12 @@ document.addEventListener('visibilitychange',()=>{
   if(document.hidden)schedule();else refresh();
 });
 window.addEventListener('online',refresh);
-window.addEventListener('offline',()=>setLive('warn','OFFLINE · waiting for network'));
+window.addEventListener('offline',()=>{
+  requestEpoch++;
+  if(activeController)activeController.abort();
+  activeController=null;inFlight=false;
+  reportDelay('Offline');setLive('warn','OFFLINE · waiting for network');schedule();
+});
 
 refresh();
 })();
@@ -3546,8 +4206,15 @@ sub dashboard_html {
 
  my$health=health_report();my$health_txt=uc($health->{status});my$health_class=$health->{status}eq'ok'?'ok':'warn';
  my$qsum=queue_snapshot();my@qparts;
- for my$t(enabled_targets()){my$m=$t->{metric};push@qparts,$t->{net}{label}.' '.$t->{channel}.' pending '.int($qsum->{$m}||0)}
- my$qdetail=html_escape(join(' · ',@qparts).' · oldest '.($qsum->{oldest_at}?age($qsum->{oldest_at}):'none'));my$state_info=state_status();my$state_txt=html_escape('state '.$state_info->{primary}.' · backup '.$state_info->{backup});
+ my @groups;
+ for my $name (sort keys %{$qsum->{by_repo}}){
+  my $row=$qsum->{by_repo}{$name};
+  next unless $row->{events};
+  push @groups,"$name · $row->{events} events / $row->{obligations} remaining".($row->{overdue}?' (overdue)':'');
+ }
+ my $queue_groups=html_escape(join(' | ',@groups));
+ for my$t(enabled_targets()){push@qparts,$t->{net}{label}.' '.$t->{channel}.' pending '.int($qsum->{by_target}{$t->{id}}{pending})}
+ my$qdetail=html_escape(join(' · ',@qparts,$qsum->{obligations}.' remaining').' · oldest '.($qsum->{oldest_at}?age($qsum->{oldest_at}):'none'));my$state_info=state_status();my$state_txt=html_escape('state '.$state_info->{primary}.' · backup '.$state_info->{backup});
  my$hero_traffic_age=html_escape($STATE{last_traffic_ok}?age($STATE{last_traffic_ok}):'waiting');
  my@hero_rows=traffic_daily_rows();my$hero_max=1;for my$hr(@hero_rows){my$v=int($hr->{clones}||0)+int($hr->{views}||0);$hero_max=$v if$v>$hero_max}
  my$hero_spark=join('',map{my$v=int($_->{clones}||0)+int($_->{views}||0);my$h=$v?int(100*$v/$hero_max):0;$h=12 if$h>0&&$h<12;'<i style="height:'.$h.'%" title="'.html_escape(($_->{date}||'').' · '.$v.' combined').'"></i>'}@hero_rows);
@@ -3589,11 +4256,11 @@ sub dashboard_html {
  my$actions_stats=html_escape("polls $STATS{actions_polls} · pages $STATS{actions_pages} · new $STATS{actions_new} · failures $STATS{actions_failures} · recovered $STATS{actions_recoveries} · slow $STATS{actions_slow_alerts} · missing $STATS{actions_missing_alerts} · flaky $STATS{actions_flaky_alerts} · sent $STATS{actions_sent} · enriched $STATS{actions_enriched} · enrich skipped $STATS{actions_enrich_skipped} · 304 $STATS{actions_not_modified} · gaps $STATS{actions_gap} · errors $STATS{actions_errors}");
  my$rss_stats=html_escape("polls $STATS{rss_polls} · new $STATS{rss_new} · sent $STATS{rss_sent} · 304 $STATS{rss_not_modified} · same $STATS{rss_unchanged} · errors $STATS{rss_errors}");
 
- my@bt=broadcast_target_snapshot();my$irc_pills='';my$broadcast_targets_html='';
+ my@bt=broadcast_target_snapshot($qsum);my$irc_pills='';my$broadcast_targets_html='';
  for my$b(@bt){
   my$cls=$b->{joined}?'ok':$b->{online}?'warn':'bad';my$state=$b->{joined}?'ON':$b->{online}?'WAIT':'OFF';
   $irc_pills.='<span class="pill"><b>'.html_escape($b->{label}.' '.$b->{channel}).'</b><span class="'.$cls.'">'.$state.'</span></span>';
-  $broadcast_targets_html.='<div class="broadcast-target"><b>'.html_escape($b->{label}.' '.$b->{channel}).' <span class="'.$cls.'">'.$state.'</span></b><small>sent '.int($b->{sent}).' · pending '.int($b->{pending}).' · last '.html_escape($b->{last_at}?age($b->{last_at}):'never').'</small></div>';
+  $broadcast_targets_html.='<div class="broadcast-target"><b>'.html_escape($b->{label}.' '.$b->{channel}).' <span class="'.$cls.'">'.$state.'</span></b><small>sent '.int($b->{sent}).' · pending '.int($b->{pending}).' · oldest '.html_escape($b->{oldest_at}?age($b->{oldest_at}):'none').($b->{overdue}?' (overdue)':'').' · last '.html_escape($b->{last_at}?age($b->{last_at}):'never').'</small></div>';
  }
  my$gh_pills='<span class="pill">API <b class="'.$api_class.'">'.$api.'</b></span><span class="pill">CI <b class="'.$ci_class.'">'.$ci.'</b></span><span class="pill">Traffic <b class="'.(traffic_state()eq'online'?'ok':traffic_state()eq'error'?'bad':'warn').'">'.html_escape(uc(traffic_state())).'</b></span><span class="pill">'.$account_name.' <b class="'.(account_state()eq'online'?'ok':account_state()eq'error'?'bad':account_state()eq'off'?'off':'warn').'">'.html_escape(uc(account_state())).'</b></span><span class="pill">Auth <b class="'.$auth_class.'">'.html_escape($auth).'</b></span>';
  my$source_pills='<span class="pill">Webhook <b class="'.$hook_class.'">'.$hook.'</b></span><span class="pill">RSS <b class="'.$rss_class.'">'.$rss.'</b></span>';
@@ -3608,6 +4275,376 @@ sub dashboard_html {
  my$last_broadcast=@{$STATE{broadcast_history}}?$STATE{broadcast_history}[-1]:undef;my$broadcast_recent='';
  if($last_broadcast){my$total=scalar keys%{$last_broadcast->{targets}||{}};my$done=scalar grep{$_}values%{$last_broadcast->{targets}||{}};$broadcast_recent='<div class="broadcast-recent">Latest fan-out · '.html_escape($last_broadcast->{id}||'?').' · <b class="'.($done==$total?'ok':'warn').'">'.$done.'/'.$total.' delivered</b> · '.html_linkify(short($last_broadcast->{text}||'',180)).'</div>'}
 
+ my $responsive=<<'CSS';
+.top{position:relative;top:auto}
+.jump,.activity-tools{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+.jump{position:sticky;top:0;background:#0b0c0ef7;z-index:15;border-bottom:1px solid var(--line)}
+.jump a,.jump button,.activity-tools button,.activity-tools input,.watch{font:inherit;font-size:13px;border:1px solid var(--line2);border-radius:6px;padding:8px 12px;color:var(--text);background:var(--panel);cursor:pointer}
+.jump a{background:none;border-color:transparent;text-decoration:none}
+.jump button{margin-left:auto;color:#98c6ff}
+.jump a:hover,.jump button:hover,.watch:hover,.watch[aria-pressed=true]{border-color:var(--accent);background:#152238}
+.jump a,.jump button{display:flex;align-items:center;min-height:42px}
+#overview,#operations,#activity,#ci-panel{scroll-margin-top:54px}
+.fleet{margin-bottom:8px}.fleet label{display:flex;gap:6px;align-items:center;min-height:42px}
+#fleet-count{font-size:13px;margin-left:12px}
+#fleet-list{max-height:44vh;overflow:auto}
+.watch{display:grid;grid-template-columns:1.2fr 2fr 1fr 1fr;width:100%;text-align:left;gap:8px;align-items:center;min-height:44px;margin-bottom:4px;overflow-wrap:anywhere}
+#ops-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));gap:8px;margin-bottom:18px}
+#ops-list>div{padding:14px;border:1px solid var(--line);border-radius:8px;background:var(--panel2);overflow-wrap:anywhere}
+#ops-list p{color:#bac3d1;margin:8px 0 0;font-size:13px}#ops-list p.warn{color:var(--warn)}
+#ops-list meter{width:100%}.activity-tools input{cursor:text;flex:1;min-width:0}
+.repo-switching #repo-data,.repo-switching #fleet-list,.repo-switching #fleet-count{display:none}
+#sync-note{overflow-wrap:anywhere}
+:focus-visible{outline:2px solid #8bc4ff;outline-offset:-2px}
+@media(max-width:900px){
+ .watch{grid-template-columns:1fr 1fr}.watch strong,.watch span:first-of-type{grid-column:1/-1}
+ .top .repo-rail,.top .repo-tabs,.top .repo-context,.toolbar-left,.toolbar-title,.repo-switcher,.toolbar-right{min-width:0;max-width:100%;box-sizing:border-box}
+ .top .repo-rail{flex-direction:column;align-items:stretch;width:100%;flex-basis:auto}
+ .repo-context,.panel-title,.toolbar-left,.toolbar-right,.repo-switcher{flex-wrap:wrap;white-space:normal;overflow-wrap:anywhere}
+ .repo-tab,.range-btn,.activity-tools>*:not(span){min-height:44px}
+ .activity-tools input,.repo-select{font-size:16px}
+ .history-row,.panel-title>*,.repo-context>*{min-width:0;overflow-wrap:anywhere;white-space:normal}
+}
+@media(max-width:560px){
+ .jump{gap:0;justify-content:space-between}.jump a,.jump button{font-size:12px;padding:6px 3px;margin:0;min-height:44px}
+ .top .repo-select{width:100%;max-width:100%;min-width:0}
+ .watch{font-size:13px;padding:10px}.toolbar-mark{display:none}
+}
+/* Dashboard 0.38 */
+:root{--muted:#b3becc;--muted2:#a0aec0;--line:#303744;--bad:#ff7885;--warn:#ffd479}
+#summary,#runtime{scroll-margin-top:54px}
+.summary-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:12px 0 8px;flex-wrap:wrap;font-size:15px}
+.summary-head button{font:600 14px system-ui;color:var(--muted);background:#121820;border:1px solid #394658;padding:7px 16px;cursor:pointer}
+.summary-head button:first-child{border-radius:7px 0 0 7px}
+.summary-head button:last-child{border-radius:0 7px 7px 0}
+.summary-head button[aria-pressed=true]{color:#eaf4ff;background:#183c66;border-color:#528ada}
+.signals{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-bottom:8px}
+.signal{--tone:#b4c6de;padding:12px 14px;display:grid;align-content:start;gap:5px;border:1px solid var(--line);border-left:3px solid var(--tone);border-radius:7px;background:linear-gradient(120deg,#19222e,#10141b);text-align:left;color:#dce7f4;cursor:pointer;font:600 13px/1.35 system-ui;text-decoration:none;overflow-wrap:anywhere;min-width:0}
+.signal[data-level=ok]{--tone:#75d8af}.signal[data-level=bad]{--tone:#ff8792}.signal[data-level=warn]{--tone:#ffcf74}
+.signal:hover{background:#1b2c40;text-decoration:none}
+.signal strong{color:var(--tone);font-size:21px;font-variant-numeric:tabular-nums}
+.signal small,.summary-head small,.daily small{color:var(--muted);font:400 13px/1.4 system-ui}
+#issue-list{margin:0 0 8px;border-radius:6px;border:1px solid #755435;background:#271e18;color:#ffdbab;padding:9px 14px 9px 32px;font-size:14px;line-height:1.55;overflow-wrap:anywhere;max-height:12rem;overflow:auto}
+#sync-note:not([hidden]){position:sticky;top:44px;background:#34291a;border:1px solid #cd944d;padding:10px;z-index:14}
+.snapshot-old .signal{--tone:#c7cdd5;filter:grayscale(1)}
+.ops-only #traffic-section,.ops-only #repo-data>.lower-grid,.ops-only .account-panel,.ops-only .toolbar-chip.repo-scope,.ops-only .pulse-strip>div:nth-child(5){display:none}
+.unavailable .stat-meta,.unavailable .audience-strip{display:none}
+.daily{margin-bottom:8px;max-height:390px;overflow:auto}
+.daily table{width:100%;border-collapse:collapse;font:14px/1.5 system-ui;font-variant-numeric:tabular-nums}
+.daily td,.daily th{border-bottom:1px solid var(--line);text-align:right;padding:7px}
+.daily th:first-child{text-align:left}.daily tr:hover{background:#192639}
+.daily thead{position:sticky;top:0;background:#1a222e}.daily small{margin-left:10px}
+.panel-title,.stat-title,.history-row,.card summary{font-size:14px;line-height:1.45}
+.stat-meta,.chart-legend,.toolbar-chip,.repo-tab-label,.panel-title small,.ci-reliability-cell small,.pulse-label,.repo-context,.stat-delta,.audience-cell span,.account-kpi span{font-size:12px;line-height:1.45}
+.stat-meta,.toolbar-right,.panel-title,.chart-legend,.repo-context{flex-wrap:wrap}
+.stat-meta>*,.panel-title>*,.toolbar-chip,.repo-context>*{min-width:0;white-space:normal;overflow-wrap:anywhere}
+.chart-axis{fill:#b8c5d6;font-size:12px}.chart-dot{pointer-events:none}
+@media(max-width:900px){
+ .signals{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .summary-head button{min-height:44px}
+ .signal strong{font-size:18px}.signal{padding:9px 10px}
+ .daily table{font-size:12px}.daily th,.daily td{padding:5px 3px}
+ .repo-context{width:100%;max-width:100%}
+}
+@media(max-width:560px){
+ .toolbar-right .toolbar-chip.repo-scope{display:none}
+ .signal strong{font-size:16px}.signal small{font-size:12px}
+ .summary-head{font-size:14px}.summary-head button{padding:6px 11px}
+ .daily{padding:6px}.daily small{display:block;margin-left:0}
+ .stat-title{font-size:13px}.stat-meta{gap:4px}
+}
+@media(max-width:375px){
+ .daily table{font-size:11px}.daily th,.daily td{padding:6px 1px}
+}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+#broadcast-targets{scroll-margin-top:60px}
+#alert-panel{border:1px solid #6c4835;background:#1f1918;border-radius:8px;margin-bottom:8px}
+.alert-head,.alert-item{display:flex;align-items:center;gap:12px;padding:10px 14px}
+.alert-head{justify-content:space-between;color:#ffd2a5;font-size:14px}
+#alert-items{max-height:240px;overflow:auto}
+.alert-item{display:grid;grid-template-columns:58px minmax(0,1fr) minmax(0,1.3fr) 18px;font:14px/1.45 system-ui;text-align:left;width:100%;border:0;border-top:1px solid #47312b;min-height:48px;color:#eddfd7;background:none;cursor:pointer;overflow-wrap:anywhere}
+.alert-item:hover,.alert-item:focus-visible{background:#332520}
+.alert-item span:first-child{color:#ffb88a;font-size:12px;font-weight:700;letter-spacing:.04em}
+.alert-item b{font-size:18px;color:#ffc797}
+#health-notes{margin:0 0 8px}#health-count{overflow-wrap:anywhere;color:#ffcca2;cursor:pointer;padding:9px 10px;font-size:14px}
+#issue-list{font-size:13px;max-height:120px}
+.repo-switching #health-notes{display:none}
+@media(max-width:700px){
+ #alert-items{max-height:152px}
+ .top .toolbar-left{width:100%}.top .toolbar-title{width:100%}
+ .top .repo-switcher label{display:none}
+ .top .repo-switcher{flex-wrap:nowrap}
+ .top .repo-switcher .repo-select{flex:1;min-width:0;width:0}
+ .top .repo-link{flex-shrink:0}
+ .top .toolbar-right .toolbar-chip:last-child{display:none}
+ .top .repo-tabs{padding-bottom:0}
+ .top .repo-context{font-size:12px}
+}
+.repo-switching #alert-panel,.repo-switching #issue-list{display:none}
+.fleet-tools,.date-tools{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:8px 0}
+.fleet-tools input[type=search],.fleet-tools select,.fleet-tools button,.date-tools button{border:1px solid #425167;border-radius:6px;color:#e3eefc;background:#131e2c;font:14px system-ui;padding:8px 12px;min-height:40px;min-width:0}
+.fleet-tools input[type=search]{flex:1 1 200px}
+.fleet-tools button,.fleet-tools select,.date-tools button{cursor:pointer}
+.fleet-tools label{font-size:14px}
+#repo-results{color:var(--muted);font-size:13px}
+#day-inspector{margin-bottom:8px;background:#111923}
+.date-tools{margin:0 0 8px;gap:16px}
+.date-tools strong{font:600 14px system-ui;font-variant-numeric:tabular-nums}
+.date-tools input{flex:1;min-width:0;height:36px;accent-color:#70aaff;cursor:pointer}
+.date-tools button:disabled{opacity:.65;cursor:default}
+.day-values{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.day-values span{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;font-size:14px;color:#c5cfdd;border-left:3px solid #5794f2;padding:0 10px}
+.day-values span:nth-child(2){border-color:#b877d9}.day-values span:nth-child(3){border-color:#56d2c9}.day-values span:nth-child(4){border-color:#73bf69}
+.day-values b{font:600 18px system-ui;font-variant-numeric:tabular-nums;color:#f1f7ff;overflow-wrap:anywhere}
+.probe-line{stroke:#edf4ff;stroke-width:1.5;stroke-dasharray:4 4;pointer-events:none}
+.chart-svg rect{cursor:crosshair}.tooltip{max-width:calc(100vw - 20px);font-size:13px;overflow-wrap:anywhere}
+.range-btn{font-size:13px;min-width:42px;min-height:34px}
+.card,.stat-panel{border-radius:8px}
+@media(max-width:700px){
+ .day-values{grid-template-columns:1fr 1fr}
+ .date-tools input{order:3;flex:1 1 100%;height:44px}
+ .date-tools{justify-content:space-between;gap:4px}
+ .fleet-tools input[type=search],.fleet-tools select,.fleet-tools button,.date-tools button,.range-btn{min-height:44px;font-size:16px}
+ .fleet-tools input[type=search]{flex:1 1 100%}
+ .fleet-tools select{flex:auto}
+ .alert-item{grid-template-columns:48px minmax(0,1fr) 16px;gap:4px 8px;padding:9px 10px}
+ .alert-item span:nth-child(3){grid-column:2;font-size:13px}
+ .alert-item b{grid-column:3;grid-row:1/3}
+ .top{padding-top:6px;padding-bottom:6px;margin-bottom:4px}
+ .top .repo-context{gap:4px 8px}
+}
+@media(pointer:coarse){.tooltip{display:none!important}}
+/* RC3 */
+:root{--bg:#090f1a;--panel:#111c2c;--panel2:#0e1726;--line:#223248;--line2:#364a64;--text:#eef4fd;--muted:#a9bad0;--muted2:#95a9c2;--accent:#56dec3;--accent2:#7becd2;--ok:#56dfb7;--bad:#ff9292;--warn:#ffd28a;--rail:230px}
+html{scroll-padding-top:12px}
+body{background:radial-gradient(ellipse at 68% 0,#102234 0,transparent 720px),var(--bg);font-variant-numeric:tabular-nums}
+body,body button,body input,body select,body small,body .signal,body .signal small,body .alert-item,body .summary-head button,body .summary-head small,body .day-values b,body .daily table{font-family:Inter,"Segoe UI",Arial,sans-serif}
+main{max-width:1640px;padding:0 32px 48px calc(var(--rail) + 32px);margin:0 auto}
+.glyph{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.side{position:fixed;top:0;left:0;bottom:0;z-index:25;width:var(--rail);padding:24px 16px 16px;background:#0d1624;border-right:1px solid var(--line);display:flex;flex-direction:column;overflow:auto;scrollbar-width:thin}
+.side>*{flex:none}.identity{display:flex;align-items:center;padding:0 6px;gap:12px}
+.brand{height:39px;width:39px;display:grid;place-items:center;border-radius:12px;background:linear-gradient(130deg,#95f7d8,#39d2bf);color:#082227;box-shadow:0 5px 25px #31d9b21c}
+.brand svg{height:29px;width:29px;stroke-width:2}
+.identity h1{font-size:18px;line-height:1.2;letter-spacing:-.55px;color:var(--text);margin:0}
+#version-badge{font-size:12px;color:var(--muted2);letter-spacing:.03em}
+.nav-caption{color:#879cb6;letter-spacing:.15em;font-size:10px;font-weight:700;text-transform:uppercase;margin:34px 12px 12px}
+.jump{display:flex;flex-direction:column;align-items:stretch;gap:4px;background:none;border:0;margin:0;position:static}
+.jump a{display:flex;gap:13px;border:0;border-radius:9px;color:#b1c1d5;font-weight:500;min-height:44px;font-size:14px;padding:9px 13px}
+.jump a[aria-current=location]{background:#153539;color:#76f3d4;font-weight:650}
+.jump a:hover,.side .repo-tab:hover{background:#1b2b40;color:white}
+.ops-only .jump a[href="#traffic-section"]{display:none}
+.side .repo-rail,.side .repo-tabs,.side .repo-context{display:flex;flex-direction:column;align-items:stretch;border:0;gap:5px;width:100%;padding:0;flex:none;min-width:0;white-space:normal}
+.side .repo-tab{display:grid;grid-template-columns:9px minmax(0,1fr) auto;grid-template-rows:auto auto;gap:3px 11px;background:none;border-radius:9px;border:1px solid transparent;box-shadow:none;padding:9px 12px;min-width:0}
+.side .repo-tab.active{background:#17283e;border-color:#263e59}
+.side .repo-tab-label,.side .repo-tab small{grid-column:2;max-width:100%;text-overflow:ellipsis;overflow:hidden;font:600 13px/1.35 Inter,Arial,sans-serif}
+.side .repo-tab small{font-size:11px;font-weight:400;color:#93a9c2}
+.side .repo-primary-mark{grid-column:3;grid-row:1/3;font-size:0;padding:0;background:none;border:0}
+.side .repo-primary-mark:after{content:"★";font-size:13px;color:#ffcf80}
+.side .repo-context{margin:8px 0 25px;align-items:flex-start;padding:0 12px;font-size:12px;gap:8px}
+.side .repo-context-state{white-space:normal;display:block;line-height:1.65;color:#9eb2cc}
+.side .repo-context-dot{display:none}
+.side-health{margin-top:auto;border-top:1px solid var(--line);padding:16px 10px 0;font-size:11px;color:#b4c5d9;letter-spacing:.08em}
+.top{display:flex;align-items:center;justify-content:space-between;margin:0 0 18px;padding:16px 0;background:none;border-bottom:1px solid var(--line);backdrop-filter:none;gap:10px}
+.top .repo-switcher,.top .toolbar-right{margin:0;display:flex;align-items:center;gap:14px}
+.top .repo-switcher label{color:var(--muted2);font:500 13px Arial,sans-serif;text-transform:none;letter-spacing:0}
+.top .repo-select{color:#eaf3ff;font:600 14px Arial,sans-serif;background:#142236;padding:9px 13px;border:1px solid #2c415b;border-radius:8px;max-width:40vw}
+#repo-link,.side .repo-permalink{font-size:13px;color:#82e6d3}
+#live-wrap{display:flex;align-items:center;gap:9px;color:var(--ok);font-size:12px}
+#live-wrap i{height:7px;width:7px;border-radius:50%;background:currentColor;box-shadow:0 0 0 4px #52efc015}
+#live-wrap[data-state=bad],#live-wrap[data-state=warn]{color:var(--warn)}
+#refresh-now{display:grid;place-items:center;width:38px;height:38px;border:1px solid #2c415b;border-radius:10px;background:#122137;color:var(--text);cursor:pointer}
+#refresh-now:hover{color:var(--accent);border-color:currentColor}
+#sync-note:not([hidden]){top:0}
+.summary-head{margin:0 0 16px}
+.summary-head>strong{font-size:24px;letter-spacing:-.65px;font-weight:650}
+#summary .summary-head>strong{font-size:29px;letter-spacing:-1px}
+.summary-head [role=group],.panel-toolbar{border:1px solid var(--line);padding:3px;border-radius:10px;background:#0b1523;display:flex}
+.summary-head button,.range-btn{border:0!important;border-radius:7px!important;font-size:13px;background:none;padding:7px 17px;color:var(--muted);font-weight:600}
+.summary-head button[aria-pressed=true],.range-btn.active{background:#1a3e45;color:#81f1dc;box-shadow:none}
+.service-grid{display:grid;grid-template-columns:1.12fr 1fr;gap:16px;margin-bottom:16px}
+.signals,.stat-row,.dashboard-row,.lower-grid{gap:14px;margin-bottom:16px}
+.signals{grid-template-columns:repeat(2,minmax(0,1fr));margin:0}
+.signal,.stat-panel,.routing,.card{border-radius:15px;border:1px solid var(--line);background:linear-gradient(118deg,#142135,#101a2b);box-shadow:0 4px 12px #03081618}
+.signal{position:relative;display:flex;flex-direction:column;justify-content:center;align-items:flex-start;min-height:112px;padding:15px 18px;gap:4px}
+.signal:hover{background:#192a41;border-color:#405973}
+.signal span{display:flex;align-items:center;gap:9px;font-size:14px;font-weight:500;color:#bdcde3}
+.signal .glyph{color:var(--tone)}
+.signal strong{font-size:25px;letter-spacing:-.6px;line-height:1.25;color:var(--text)}
+.signal:first-child strong{color:var(--tone);font-size:21px;letter-spacing:.02em}
+.signal small{font-size:13px;overflow-wrap:anywhere;max-width:100%}
+.routing{padding:16px 20px;display:flex;flex-direction:column;justify-content:space-between;min-width:0;background:radial-gradient(ellipse at 42% 50%,#11333d88,transparent 70%),radial-gradient(#29405977 .85px,transparent 1px) 0 0/14px 14px,#0f1b2b}
+.map-heading,.map-foot{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
+.map-heading strong{font-size:16px}
+#map-count{font-size:12px;color:#c7d7e9;background:#1a2c42;border:1px solid #2c4159;border-radius:15px;padding:4px 10px}
+.map-foot{font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+.map-foot a{color:var(--accent2)}
+#route-link{display:block;width:100%}
+#route-map{display:block;width:100%;height:174px;font-size:14px;font-weight:600;color:#55e3c2}
+.wire{stroke:currentColor;fill:none;stroke-width:2;opacity:.34}
+.wire.flow,.wire.broken{stroke-dasharray:6 14;opacity:.95}
+.wire.flow{animation:route 4s linear infinite}
+@keyframes route{to{stroke-dashoffset:-80}}
+.snapshot-old .routing,.snapshot-old #alert-panel{filter:grayscale(1)}
+.snapshot-old .wire.flow{animation:none}
+#alert-panel{background:#221e25;border:1px solid #54363e;border-radius:14px;overflow:hidden}
+.alert-head{padding:11px 18px;color:#ffc39f}
+#alert-count{font-size:12px;color:#e8bcac}
+.alert-item{border-color:#42313b;padding:10px 18px;background:none}
+.alert-item span:first-child{background:#452d32;text-align:center;padding:4px;border-radius:6px;font-size:11px}
+.alert-item span:nth-child(3){color:#dfc4be}
+#health-count{color:#dcb4ab;font-size:13px}
+.card{padding:16px 18px}
+details.card>summary{letter-spacing:0;text-transform:none;font-size:14px;color:#deebff;justify-content:flex-start}
+details.card>summary:after{margin-left:auto}
+#fleet-count{font-size:12px;font-weight:500;margin:0}
+#traffic-section{margin-top:24px;scroll-margin-top:12px}
+#traffic-section .summary-head strong small{font-size:12px;padding:4px 9px;border-radius:7px;letter-spacing:0;margin-left:7px;background:#1c2b42}
+.stat-panel{padding:16px;display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:7px 8px;--series:#72acff}
+.stat-panel:before{display:none}
+.stat-panel.unique{--series:#c890ff}.stat-panel.views{--series:#56d2c9}.stat-panel.visitors{--series:#86d892}
+.spark{width:100%;max-width:112px;height:40px;color:var(--series);justify-self:end}
+.stat-title,.stat-meta{grid-column:1/-1;min-width:0}
+.stat-title{font-size:14px;color:#c0cfe4}
+.stat-value{color:#f3f6ff;font-size:30px;margin:0}
+.stat-meta{margin:0;gap:4px;font-size:12px;line-height:1.4;overflow-wrap:anywhere}
+.panel-title{font-size:16px;color:#e2edfa;letter-spacing:-.2px;margin-bottom:14px}
+.chart-grid{stroke:#2b3c53;stroke-dasharray:4 4}
+.chart-legend{gap:12px;flex-wrap:wrap}
+.archive-chips{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0}
+.archive-chips .toolbar-chip{background:#121c2c;flex-wrap:wrap}
+.audience-cell,.pulse-cell,.ci-reliability-cell,.account-kpi,.audit-target{border-radius:10px;background:#111c2c}
+@media(min-width:1051px) and (max-width:1260px){
+ :root{--rail:196px}.side{padding:20px 10px}.service-grid{grid-template-columns:1fr 1fr}
+ main{padding-right:18px;padding-left:calc(var(--rail) + 18px)}
+ .signal,.stat-panel{padding:12px}.signal span{font-size:13px}
+}
+@media(max-width:1050px){
+ main{padding:0 16px 36px}
+ .side{position:static;width:auto;display:block;background:none;padding:14px 0 0;border:0;overflow:visible}
+ .identity{padding:0;gap:9px}.identity>div:last-child{display:flex;align-items:center;gap:8px}
+ .brand{width:32px;height:32px}
+ .nav-caption,.side-health{display:none}
+ .jump{flex-direction:row;gap:4px;overflow-x:auto;border-bottom:1px solid var(--line);margin:10px 0 0;scrollbar-width:thin}
+ .jump a{gap:6px;padding:8px 10px;justify-content:center;flex:none;min-height:40px}
+ .jump .glyph{width:16px}.side .repo-rail{display:none}
+ .top{padding:10px 0;flex-direction:row;align-items:center}
+ .top .repo-select{max-width:46vw}
+ .service-grid{grid-template-columns:1.1fr 1fr;gap:10px}
+ .signals,.stat-row{gap:10px}.signal{padding:12px}
+ .routing{padding:14px}
+}
+@media(max-width:850px){
+ .service-grid{grid-template-columns:1fr}
+ .signals{grid-template-columns:repeat(2,minmax(0,1fr))}
+ #route-map{height:152px}
+ .top .repo-switcher label{display:none}
+ .top .repo-switcher{flex:1;min-width:0}
+ .top .repo-switcher .repo-select{width:0;max-width:none;flex:1}
+}
+@media(max-width:630px){
+ main{padding:0 12px 30px}
+ .jump{gap:4px}.jump a{padding:8px;font-size:13px;min-height:44px}
+ .jump a .glyph{display:none}
+ .top{margin-bottom:14px}
+ .toolbar-right #live-wrap{position:absolute;right:2px;top:-87px;font-size:11px}
+ #live-badge{max-width:33vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+ #refresh-now{width:44px;height:44px}
+ .top .repo-switcher{gap:7px}
+ #summary .summary-head>strong{font-size:23px}
+ .summary-head>strong{font-size:20px}
+ .summary-head{margin-bottom:12px}
+ .summary-head button,.range-btn{min-height:40px;padding:6px 12px}
+ .signal strong{font-size:21px}.signal:first-child strong{font-size:17px}
+ .signal span,.stat-title{font-size:13px;gap:6px}
+ .signal small,.stat-meta{font-size:12px}
+ .signal .glyph{width:16px}
+ .signal{min-height:104px;gap:5px}
+ .signal,.stat-panel,.card,.routing{padding:12px;border-radius:12px}
+ .routing{padding-bottom:10px}
+ #route-map{height:auto}
+ .map-heading strong{font-size:14px}
+ .alert-item{padding:10px}
+ .stat-value{font-size:23px}
+ .stat-panel{gap:5px}
+ .stat-panel .stat-title{font-size:13px}
+ .chart-legend{font-size:12px}
+ #alert-items{max-height:180px}
+ .summary-head [role=group]{padding:2px}
+ #traffic-section .summary-head{gap:5px}
+ .identity h1{font-size:16px}
+ #version-badge{font-size:10px}
+}
+/* Compact navigation and route details */
+.brand,.jump .glyph,.signal .glyph,#live-wrap i,.top .repo-switcher label{margin-right:9px}
+.identity,.jump a,.signal span,#live-wrap,.top .repo-switcher,.top .toolbar-right,details.card>summary,.chart-legend{gap:0}
+.signal strong{margin:4px 0}.signal{gap:0}
+#refresh-now,#repo-link,#fleet-count,.chart-legend span+span,.chart-legend #chart-updated{margin-left:12px}
+#rail-toggle{display:none}
+#route-link{border:0;background:none;color:inherit;padding:0;cursor:pointer;font:inherit}
+#route-link:hover .wire{opacity:1}
+#route-link:focus-visible{outline-offset:3px}
+#channel-list{margin:8px 0 0;padding:0;list-style:none;max-height:160px;overflow:auto}
+#channel-list li{display:flex;justify-content:space-between;border-top:1px solid var(--line2);padding:9px 0;font-size:13px;overflow-wrap:anywhere}
+#channel-list li b{margin-left:10px;text-align:right}
+#map-toggle{font:inherit;font-weight:600;background:none;border:0;padding:0 6px;color:var(--accent2);cursor:pointer}
+.repo-switching .routing{visibility:hidden}
+.signal span,.signal small,.panel-title,.stat-meta,.watch,.map-foot,.summary-head{overflow-wrap:anywhere;min-width:0}
+.stat-value{overflow-wrap:anywhere;min-width:0}
+.stat-panel{grid-template-columns:minmax(0,max-content) minmax(0,1fr)}
+.stat-meta span{margin-right:5px}
+.chart-legend>span{display:inline-flex;align-items:center}
+.chart-legend i{margin-right:5px}
+.top .repo-select{min-height:40px}
+#live-badge{font-size:12px}
+#live-wrap[data-state=sync]{color:#a7bdd3}
+@media(min-width:1051px){
+ .side .jump a{margin-bottom:3px}
+}
+@media(max-width:1050px){
+ .side{position:relative}
+ .side .repo-rail.expanded{display:block;position:absolute;top:calc(100% + 64px);left:0;right:0;max-height:55vh;overflow:auto;background:#111f32;padding:10px;box-shadow:0 15px 25px #0006;border:1px solid var(--line2);border-radius:12px}
+ .side .repo-tabs{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr))}
+ .side .repo-context{margin-bottom:5px}
+ #rail-toggle{display:flex;justify-content:center;align-items:center;width:40px;height:40px;border:1px solid var(--line2);border-radius:9px;background:#142236;color:var(--accent2);margin-right:7px;cursor:pointer}
+ #rail-toggle[aria-expanded=true]{background:#205147}
+ .top .repo-switcher{flex:1}
+ .top .repo-select{min-width:0;flex:1}
+ .identity h1{margin-right:8px}
+ .jump a{margin-right:3px}
+}
+@media(max-width:630px){
+ .toolbar-right #live-wrap{position:static}
+ #live-wrap i{display:none}
+ #live-badge{font-size:11px;max-width:28vw}
+ .top{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:7px}
+ .top .repo-switcher .repo-select{font-size:14px;padding:8px 4px;min-height:44px}
+ #repo-link{font-size:0;margin-left:4px}
+ #repo-link:after{content:"↗";font-size:19px}
+ #refresh-now{margin-left:4px;width:39px}
+ .jump a{font-size:12px;padding:7px}
+ .top #live-wrap{display:none}
+ .identity #live-wrap{display:flex;margin-left:auto}
+ .signal .glyph{margin-right:5px}
+ .signal{padding:10px}
+ .stat-title{font-size:13px;line-height:1.35}
+ .chart-legend span+span,.chart-legend #chart-updated{margin-left:6px}
+ .routing{padding:13px}
+ #route-map{min-height:118px}
+ #map-toggle{min-height:32px}
+ .map-foot a{display:none}
+}
+@media(max-width:420px){
+.side .jump{display:grid;grid-template-columns:repeat(3,1fr);overflow:visible}
+.side .jump a{margin:0;min-height:40px;padding:4px}
+}
+@media(prefers-reduced-motion:reduce){.wire.flow{animation:none}}
+#alert-types:not([hidden]){display:flex;flex-wrap:wrap;padding:0 12px 7px}
+#alert-types button{background:#30262e;color:#efd6ce;font-weight:600;font-family:inherit;font-size:12px;border:1px solid #68464c;border-radius:8px;min-height:34px;margin:0 5px 5px 0;padding:5px 11px;cursor:pointer}
+#alert-types button[aria-pressed=true]{color:#ffdcbb;border-color:#e8a678;background:#52352e}
+#alert-types button:hover{border-color:#ffdcbb}
+#alert-types button:focus-visible{outline:2px solid #62e5ca}
+@media(max-width:630px){#alert-types button{min-height:42px;padding:4px 8px}}
+CSS
  return <<"HTML";
 <!doctype html>
 <html lang="en">
@@ -3671,34 +4708,66 @@ details.card>summary{cursor:pointer;list-style:none;display:flex;align-items:cen
 \@media(max-width:900px){.hero-metrics,.ops-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.essential-strip{align-items:flex-start;flex-direction:column}.essential-note{white-space:normal}}
 \@media(max-width:900px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.stats,.traffic-kpis,.broadcast-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 \@media(max-width:520px){.grid,.stats,.traffic-kpis,.traffic-columns,.broadcast-grid,.hero-metrics,.ops-grid,.account-kpis{grid-template-columns:1fr}.full{grid-column:1}.hero{padding:15px}.top{align-items:flex-start}.hero-head{flex-direction:column}.essential-strip{padding:9px}}
+$responsive
 </style>
 </head>
 <body><main>
-<div class="top">
- <div class="toolbar-left"><div class="toolbar-mark">G</div><div class="toolbar-title"><h1>$app <span class="badge" id="version-badge">v$ver</span></h1><div class="repo-switcher"><label for="repo-select">Repository</label><select class="repo-select" id="repo-select" aria-label="Displayed GitHub repository">$repo_options</select><a class="repo-link" id="repo-link" href="$repo_github_url" rel="noopener noreferrer">GitHub ↗</a></div></div></div>
- <div class="toolbar-right"><span class="toolbar-chip"><span id="health-badge" class="$health_class">●</span><strong id="health-text">HEALTH $health_txt</strong></span><span class="toolbar-chip"><span class="live-dot"></span><strong id="live-badge">LIVE · connecting…</strong></span><span class="toolbar-chip repo-scope"><span id="toolbar-closed-label">$closed_label</span> <strong id="toolbar-latest-traffic">$closed_clones</strong></span><span class="toolbar-chip repo-scope">Audience <strong id="toolbar-audience">$audience->{clone_uniques} cloners · $audience->{view_uniques} visitors</strong></span><span class="toolbar-chip">UTC · rolling 14d</span></div>
- <div class="repo-rail"><nav class="repo-tabs" id="repo-tabs" aria-label="Watched repositories">$repo_tabs</nav><div class="repo-context"><span id="repo-count">$repo_count watched · @{[$repo_index+1]}/$repo_count</span><span class="repo-context-state"><i class="repo-context-dot $repo_context_state" id="repo-context-dot" aria-hidden="true"></i><span id="repo-context-health" aria-live="polite">$repo_context_health</span></span><a class="repo-permalink" id="repo-permalink" href="$repo_permalink">Permalink</a></div></div>
+<aside class="side">
+<div class="identity"><div class="brand"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg></div><div><h1>$app</h1><span id="version-badge">v$ver</span></div></div>
+<div class="nav-caption">Workspace</div>
+<nav class="jump" aria-label="Dashboard sections"><a href="#summary"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"/></svg><span>Overview</span></a><a href="#traffic-section"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 20V4m0 16h18M7 15l4-5 4 2 6-8"/></svg><span>Traffic</span></a><a href="#ci-panel"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 13l5 5L20 6M3 4h8"/></svg><span>CI</span></a><a href="#operations"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4l18 8-18 8 4-8zM7 12h14"/></svg><span>Delivery</span></a><a href="#activity"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg><span>Activity</span></a><a href="#runtime"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v16H4zM8 9l3 3-3 3m6 0h3"/></svg><span>Runtime</span></a></nav>
+<div class="nav-caption">Repositories</div><div class="repo-rail" id="repo-rail"><nav class="repo-tabs" id="repo-tabs" aria-label="Watched repositories">$repo_tabs</nav><div class="repo-context"><span id="repo-count">$repo_count watched · @{[$repo_index+1]}/$repo_count</span><span class="repo-context-state"><i class="repo-context-dot $repo_context_state" id="repo-context-dot" aria-hidden="true"></i><span id="repo-context-health" aria-live="polite">$repo_context_health</span></span><a class="repo-permalink" id="repo-permalink" href="$repo_permalink">Permalink</a></div></div>
+<div class="side-health"><span id="health-badge" class="$health_class">●</span> <strong id="health-text">HEALTH $health_txt</strong></div>
+</aside>
+<div class="top"><div class="repo-switcher"><button type="button" id="rail-toggle" aria-label="Watched repositories" aria-expanded="false" aria-controls="repo-rail"><svg viewBox="0 0 24 24" class="glyph" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18"/></svg></button><label for="repo-select">Repository</label><select class="repo-select" id="repo-select" aria-label="Displayed GitHub repository">$repo_options</select><a class="repo-link" id="repo-link" href="$repo_github_url" rel="noopener noreferrer">GitHub ↗</a></div><div class="toolbar-right"><span id="live-wrap"><i></i><strong id="live-badge">Connecting…</strong></span><button type="button" id="refresh-now" aria-label="Refresh" title="Refresh"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 5v6h-6M3 19v-6h6M20 10a8 8 0 0 0-14-4M4 14a8 8 0 0 0 14 4"/></svg></button></div></div>
+<p class="warn" role="status" id="sync-note" hidden></p>
+<section id="summary" aria-label="Service overview">
+<div class="summary-head"><strong>Overview</strong><div role="group" aria-label="Dashboard view"><button type="button" id="view-full" aria-pressed="true">Full</button><button type="button" id="view-ops" aria-pressed="false">Ops</button></div></div>
+<div class="service-grid"><div class="signals">
+<a class="signal" href="#runtime"><span><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21S3 17 3 10V5l9-3 9 3v5c0 7-9 11-9 11zM8 11l3 3 5-6"/></svg>Service health</span><strong id="service-signal">$health_txt</strong><small id="service-signal-note">Runtime diagnostics</small></a>
+<button class="signal" type="button" id="open-review"><span><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4v16M6 12q12 0 12-8M3 4h6M3 20h6M15 4h6"/></svg>Repos to review</span><strong id="repos-signal">—</strong><small id="repos-signal-note">Open review list</small></button>
+<a class="signal" href="#operations"><span><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8h18M3 16h18M10 3L6 21M18 3l-4 18"/></svg>IRC targets</span><strong id="irc-signal">$hero_fanout_joined / $hero_fanout_total</strong><small id="irc-signal-note">Channels joined</small></a>
+<a class="signal" href="#operations"><span><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M3 12h12M3 18h6"/></svg>Deliveries</span><strong id="queue-signal">—</strong><small id="queue-signal-note">Checking queue</small></a>
 </div>
-
+<div class="routing"><div class="map-heading"><strong>IRC routing</strong><span id="map-count"></span></div>
+<button id="route-link" type="button" aria-controls="channel-list" aria-expanded="false"><svg id="route-map" viewBox="0 0 440 178" aria-hidden="true"></svg></button>
+<div class="map-foot"><span id="map-repo">$repo</span><button id="map-toggle" type="button" aria-expanded="false" aria-controls="channel-list">Channels ＋</button><a href="#broadcast-targets">Delivery ↗</a></div><ul id="channel-list" hidden></ul></div></div>
+<div id="alert-panel" hidden><div class="alert-head"><strong>Needs attention</strong><span id="alert-count"></span></div><div id="alert-types" role="group" aria-label="Filter alerts" hidden><button type="button" data-kind="">All</button><button type="button" data-kind="IRC">IRC</button><button type="button" data-kind="CI">CI</button><button type="button" data-kind="QUEUE">QUEUE</button><button type="button" data-kind="API">API</button></div><div id="alert-items"></div></div>
+<details id="health-notes" hidden><summary id="health-count"></summary><ul id="issue-list" hidden></ul></details></section>
+<details class="card fleet" id="overview"><summary>Repositories <span id="fleet-count"></span></summary>
+<div class="fleet-tools"><input id="repo-filter" aria-keyshortcuts="/" title="Search repositories (/)" type="search" placeholder="Find repository" aria-label="Filter by repository name">
+<select id="repo-order" aria-label="Repository order"><option value="review">Priority</option><option value="queue">Most pending</option><option value="ci">Most CI failures</option><option value="name">Name A–Z</option></select>
+<label><input type="checkbox" id="review-only"> Needs review only</label><span id="repo-results"></span><button type="button" id="reset-repos">Reset</button></div><div id="fleet-list"></div></details>
+<div id="repo-data">
+<section id="traffic-section" aria-label="Selected repository traffic">
+<div class="summary-head"><strong>Repository traffic <small>14 days</small></strong><small id="traffic-age"></small></div>
 <div class="stat-row">
- <section class="stat-panel clone"><div class="stat-title">Clones · 14 days</div><div class="stat-value" id="stat-clones">$audience->{clones}</div><div class="stat-meta"><span id="stat-clones-unique">$audience->{clone_uniques} unique cloners</span><span id="stat-clones-delta" class="stat-delta">@{[$closed_traffic->{available}?'J-'.$closed_lag.' · '.$closed_traffic->{clones}.' / '.$closed_traffic->{clone_uniques}.' unique':'J-1 waiting']}</span></div></section>
- <section class="stat-panel unique"><div class="stat-title">Unique cloners · 14 days</div><div class="stat-value" id="stat-clone-uniques">$audience->{clone_uniques}</div><div class="stat-meta"><span id="stat-clone-uniques-today">@{[$closed_traffic->{available}?$closed_traffic->{clone_uniques}.' on J-'.$closed_lag:'J-1 waiting']}</span><span id="stat-clone-uniques-delta" class="stat-delta $closed_clone_unique_delta_class">$closed_clone_unique_delta_text</span></div></section>
- <section class="stat-panel views"><div class="stat-title">Views · 14 days</div><div class="stat-value" id="stat-views">$audience->{views}</div><div class="stat-meta"><span id="stat-views-unique">$audience->{view_uniques} unique visitors</span><span id="stat-views-delta" class="stat-delta">@{[$closed_traffic->{available}?'J-'.$closed_lag.' · '.$closed_traffic->{views}.' / '.$closed_traffic->{view_uniques}.' unique':'J-1 waiting']}</span></div></section>
- <section class="stat-panel visitors"><div class="stat-title">Unique visitors · 14 days</div><div class="stat-value" id="stat-view-uniques">$audience->{view_uniques}</div><div class="stat-meta"><span id="stat-view-uniques-today">@{[$closed_traffic->{available}?$closed_traffic->{view_uniques}.' on J-'.$closed_lag:'J-1 waiting']}</span><span id="stat-view-uniques-delta" class="stat-delta $closed_view_unique_delta_class">$closed_view_unique_delta_text</span></div></section>
+ <section class="stat-panel clone"><div class="stat-title">Clones · 14 days</div><div class="stat-value" id="stat-clones">$audience->{clones}</div><svg class="spark" id="trend-clones" viewBox="0 0 100 40" aria-hidden="true"></svg><div class="stat-meta"><span id="stat-clones-unique">$audience->{clone_uniques} unique cloners</span><span id="stat-clones-delta" class="stat-delta">@{[$closed_traffic->{available}?'J-'.$closed_lag.' · '.$closed_traffic->{clones}.' / '.$closed_traffic->{clone_uniques}.' unique':'J-1 waiting']}</span></div></section>
+ <section class="stat-panel unique"><div class="stat-title">Unique cloners · 14 days</div><div class="stat-value" id="stat-clone-uniques">$audience->{clone_uniques}</div><svg class="spark" id="trend-clone_uniques" viewBox="0 0 100 40" aria-hidden="true"></svg><div class="stat-meta"><span id="stat-clone-uniques-today">@{[$closed_traffic->{available}?$closed_traffic->{clone_uniques}.' on J-'.$closed_lag:'J-1 waiting']}</span><span id="stat-clone-uniques-delta" class="stat-delta $closed_clone_unique_delta_class">$closed_clone_unique_delta_text</span></div></section>
+ <section class="stat-panel views"><div class="stat-title">Views · 14 days</div><div class="stat-value" id="stat-views">$audience->{views}</div><svg class="spark" id="trend-views" viewBox="0 0 100 40" aria-hidden="true"></svg><div class="stat-meta"><span id="stat-views-unique">$audience->{view_uniques} unique visitors</span><span id="stat-views-delta" class="stat-delta">@{[$closed_traffic->{available}?'J-'.$closed_lag.' · '.$closed_traffic->{views}.' / '.$closed_traffic->{view_uniques}.' unique':'J-1 waiting']}</span></div></section>
+ <section class="stat-panel visitors"><div class="stat-title">Unique visitors · 14 days</div><div class="stat-value" id="stat-view-uniques">$audience->{view_uniques}</div><svg class="spark" id="trend-view_uniques" viewBox="0 0 100 40" aria-hidden="true"></svg><div class="stat-meta"><span id="stat-view-uniques-today">@{[$closed_traffic->{available}?$closed_traffic->{view_uniques}.' on J-'.$closed_lag:'J-1 waiting']}</span><span id="stat-view-uniques-delta" class="stat-delta $closed_view_unique_delta_class">$closed_view_unique_delta_text</span></div></section>
 </div>
 
 <div class="dashboard-row">
- <section class="card chart-panel"><div class="panel-title"><span>Repository traffic · <b class="panel-repo" id="traffic-repo">$repo</b></span><div class="panel-toolbar"><button class="range-btn" data-range="7">7d</button><button class="range-btn active" data-range="14">14d</button><button class="range-btn" data-range="30">30d</button><button class="range-btn" data-range="90">90d</button></div></div><div class="chart-wrap"><svg id="traffic-chart" class="chart-svg" role="img" aria-label="GitHub clones and views over time"></svg><div id="chart-tooltip" class="tooltip"></div></div><div class="chart-legend"><span><i class="legend-blue"></i>Clones</span><span><i class="legend-cyan"></i>Views</span><span id="chart-updated">updated $hero_traffic_age · $traffic_history->{days}d retained</span></div></section>
+ <section class="card chart-panel"><div class="panel-title"><span>Clones &amp; views · <b class="panel-repo" id="traffic-repo">$repo</b></span><div class="panel-toolbar"><button class="range-btn" data-range="7">7d</button><button class="range-btn active" data-range="14">14d</button><button class="range-btn" data-range="30">30d</button><button class="range-btn" data-range="90">90d</button></div></div><div class="chart-wrap"><svg id="traffic-chart" class="chart-svg" role="img" aria-label="GitHub clones and views over time"></svg><div id="chart-tooltip" class="tooltip"></div></div><div class="chart-legend"><span><i class="legend-blue"></i>Clones</span><span><i class="legend-cyan"></i>Views</span><span id="chart-updated">updated $hero_traffic_age · $traffic_history->{days}d retained</span></div></section>
  <section class="card unique-chart-panel"><div class="panel-title"><span>Unique audience</span><small id="unique-chart-range">14d daily curve</small></div><div class="chart-wrap"><svg id="unique-chart" class="chart-svg" role="img" aria-label="Daily unique cloners and unique visitors"></svg><div id="unique-chart-tooltip" class="tooltip"></div></div><div class="chart-legend"><span><i class="legend-unique-cloners"></i>Unique cloners</span><span><i class="legend-unique-visitors"></i>Unique visitors</span></div><div class="unique-chart-note">GitHub aggregates unique cloners and visitors; raw IP addresses are not exposed.</div></section>
 </div>
 
-<div class="audience-strip">
+<div class="card" id="day-inspector" hidden>
+<div class="date-tools"><strong id="inspected-date"></strong><input type="range" min="0" max="0" step="1" value="0" id="day-slider" aria-label="Inspect a UTC day"><button id="day-latest" type="button">Latest</button></div>
+<div class="day-values"><span>Clones <b id="day-clones"></b></span><span>Cloners <b id="day-clone_uniques"></b></span><span>Views <b id="day-views"></b></span><span>Visitors <b id="day-view_uniques"></b></span></div>
+</div>
+<details class="card daily"><summary>Daily figures · UTC <small id="day-count"></small></summary>
+<table aria-label="Daily traffic for the selected range"><thead><tr><th scope="col">Date</th><th scope="col">Clones</th><th scope="col">Cloners</th><th scope="col">Views</th><th scope="col">Visitors</th></tr></thead><tbody id="daily-data"></tbody></table>
+</details>
+<div class="archive-chips"><span class="toolbar-chip repo-scope"><span id="toolbar-closed-label">$closed_label</span> <strong id="toolbar-latest-traffic">$closed_clones</strong></span><span class="toolbar-chip repo-scope">Audience <strong id="toolbar-audience">$audience->{clone_uniques} cloners · $audience->{view_uniques} visitors</strong></span><span class="toolbar-chip">UTC · rolling 14d</span></div><div class="audience-strip">
  <div class="audience-cell"><span>Clone depth</span><strong id="audience-clone-depth">@{[traffic_num($audience->{clones_per_unique},2)]} / cloner</strong></div>
  <div class="audience-cell"><span>Daily unique avg</span><strong id="audience-unique-average">@{[traffic_num($audience->{avg_daily_clone_uniques},1)]} cloners</strong></div>
  <div class="audience-cell"><span>Unique clone peak</span><strong id="audience-unique-peak">$aud_peak_value · $aud_peak_date</strong></div>
  <div class="audience-cell"><span>7d clones</span><strong id="audience-week-change" class="$aud_change_class">$aud_change_sign@{[traffic_num($aud_clone_change->{pct},1)]}% vs previous</strong></div>
 </div>
 
+</section>
 <div class="pulse-strip">
  <div class="pulse-cell"><span class="pulse-label">Webhook</span><span class="pulse-value $hook_class" id="pulse-webhook">$hook</span></div>
  <div class="pulse-cell repo-scope"><span class="pulse-label">CI</span><span class="pulse-value $ci_class" id="pulse-ci">$ci</span></div>
@@ -3708,7 +4777,7 @@ details.card>summary{cursor:pointer;list-style:none;display:flex;align-items:cen
  <div class="pulse-cell"><span class="pulse-label">Latest</span><span class="pulse-value" id="pulse-latest">$last_age</span></div>
 </div>
 
-<section class="card ci-reliability-panel">
+<section class="card ci-reliability-panel" id="ci-panel">
  <div class="panel-title"><span>CI reliability · <b class="panel-repo" id="ci-repo">$repo</b></span><small id="ci-rel-window">$ci_rel->{window_days}d window · $ci_rel->{runs} runs retained · $ci_rel->{coverage_days}d coverage · health $ci_rel_scope</small></div>
  <div class="ci-reliability-grid">
   <div class="ci-reliability-cell"><span>Signal</span><strong id="ci-rel-state" class="$ci_rel_class">$ci_rel_state</strong><small id="ci-rel-state-note">$ci_rel_state_note</small></div>
@@ -3736,16 +4805,18 @@ details.card>summary{cursor:pointer;list-style:none;display:flex;align-items:cen
  <div class="panel-title" style="margin-top:10px"><span>Recent portfolio changes</span><small>silent audit · no broadcast</small></div><div id="account-changes">$account_changes_html</div>
 </section>
 
-<section class="card full" style="margin-bottom:8px"><div class="panel-title"><span>Delivery integrity</span><small>independent IRC target audit</small></div><div class="audit-summary" id="broadcast-targets">$broadcast_targets_html</div><div class="broadcast-recent" id="broadcast-recent">$broadcast_recent</div></section>
-<section class="card full" style="margin-bottom:8px"><div class="panel-title"><span>Recent activity</span><small><span id="latest-source">$last_source</span> · <span id="latest-age">$last_age</span></small></div><div id="latest-text" class="value" style="font-size:14px;margin-bottom:8px">$le</div><div id="recent-activity">$history_html</div></section>
+<section id="operations" class="card full" style="margin-bottom:8px"><div class="panel-title"><span>Service diagnostics</span><small>All repositories</small></div><div id="ops-list"></div>
+<div class="panel-title"><span>Delivery integrity</span><small>independent IRC target audit</small></div><div class="audit-summary" id="broadcast-targets">$broadcast_targets_html</div><div class="small" id="queue-groups" style="overflow-wrap:anywhere">$queue_groups</div><div class="broadcast-recent" id="broadcast-recent">$broadcast_recent</div></section>
+<section id="activity" class="card full" style="margin-bottom:8px"><div class="panel-title"><span>Recent activity</span><small><span id="latest-source">$last_source</span> · <span id="latest-age">$last_age</span></small></div><div id="latest-text" class="value" style="font-size:14px;margin-bottom:8px">$le</div><div class="activity-tools"><input id="activity-filter" type="search" aria-label="Filter history by source or text" placeholder="Filter by source or text"><span id="activity-count"></span><button type="button" id="clear-filter">Clear</button></div><div id="recent-activity">$history_html</div></section>
 
-<details class="card full" style="margin-bottom:8px"><summary>Runtime diagnostics <span class="details-note">IRC · GitHub APIs · sources · state</span></summary><div class="ops-grid"><div class="card compact-card"><div class="label">IRC fan-out</div><div class="compact-lines" id="irc-pills">$irc_pills</div><div class="small" id="irc-detail">@{[scalar(@bt)]} delivery targets · one persistent queue</div></div><div class="card compact-card"><div class="label">GitHub</div><div class="compact-lines" id="github-pills">$gh_pills</div><div class="small" id="github-detail">$api_detail · $ci_detail</div></div><div class="card compact-card"><div class="label">Sources</div><div class="compact-lines" id="source-pills">$source_pills</div><div class="small" id="source-detail">$lh · RSS $rss_detail_txt</div></div><div class="card compact-card"><div class="label">Runtime</div><div class="compact-lines" id="runtime-pills">$sys_pills</div><div class="small" id="runtime-detail">$qdetail · $state_txt</div></div></div></details>
+<details class="card full" id="runtime" style="margin-bottom:8px"><summary>Runtime diagnostics <span class="details-note">IRC · GitHub APIs · sources · state</span></summary><div class="ops-grid"><div class="card compact-card"><div class="label">IRC fan-out</div><div class="compact-lines" id="irc-pills">$irc_pills</div><div class="small" id="irc-detail">@{[scalar(@bt)]} delivery targets · one persistent queue</div></div><div class="card compact-card"><div class="label">GitHub</div><div class="compact-lines" id="github-pills">$gh_pills</div><div class="small" id="github-detail">$api_detail · $ci_detail</div></div><div class="card compact-card"><div class="label">Sources</div><div class="compact-lines" id="source-pills">$source_pills</div><div class="small" id="source-detail">$lh · RSS $rss_detail_txt</div></div><div class="card compact-card"><div class="label">Runtime</div><div class="compact-lines" id="runtime-pills">$sys_pills</div><div class="small" id="runtime-detail">$qdetail · $state_txt</div></div></div></details>
 <details class="card full"><summary>Persistent counters <span class="details-note">technical diagnostics</span></summary><div class="stats"><div class="stat"><b>Webhook</b><span id="counter-webhook">$hook_stats</span></div><div class="stat"><b>GitHub events</b><span id="counter-events">$poll_stats</span></div><div class="stat"><b>GitHub Actions</b><span id="counter-actions">$actions_stats</span></div><div class="stat"><b>Broadcast</b><span id="counter-broadcast">enqueued $STATS{broadcast_enqueued} · complete $STATS{broadcast_completed} · attempts $STATS{broadcast_delivery_attempts} · failures $STATS{broadcast_delivery_failures}</span></div><div class="stat"><b>GitHub Traffic</b><span id="counter-traffic">cycles $STATS{traffic_cycles} · requests $STATS{traffic_requests} · 403 $STATS{traffic_forbidden} · errors $STATS{traffic_errors}</span></div><div class="stat"><b>$account_name portfolio</b><span id="counter-account">polls $STATS{account_polls} · pages $STATS{account_pages} · 304 $STATS{account_not_modified} · repositories observed $STATS{account_repos_seen} · changes $STATS{account_changes_detected} · errors $STATS{account_errors}</span></div><div class="stat"><b>Forum RSS</b><span id="counter-rss">$rss_stats</span></div></div></details>
 <footer>$app · live dashboard · Exact GitHub totals use a rolling 14-day UTC window; daily curves retain up to @{[MAX_TRAFFIC_DAYS]} days. “Unique” means GitHub unique cloners/visitors, not IP addresses. Portfolio data is restricted to public repositories owned by $account_name. · <a href="?api=dashboard">dashboard JSON</a> · <a href="?api=ci">CI reliability JSON</a> · <a href="?api=broadcast">broadcast JSON</a> · <a href="?api=traffic">traffic JSON</a> · <a href="?api=account">account JSON</a></footer>
-</main></body></html>
+</div></main></body></html>
 HTML
 }
 sub status_payload {
+ my $queue=queue_snapshot();
  my@targets=map{my$c=channel_config($_->{net},$_->{channel});{network=>$_->{net}{id},label=>$_->{net}{label},channel=>$_->{channel},transport=>$_->{net}{tls}?'tls':'tcp',joined=>$c&&$c->{joined}?1:0,join_error=>$c?clean($c->{join_error}||''):'',delivery_error=>$c?clean($c->{send_error}||''):'',delivery_retry_at=>$c?int($c->{send_retry_at}||0):0,plain_only=>$c&&$c->{plain_only}?1:0,awaiting=>delivery_receipt($_->{id})?1:0}}enabled_targets();
  my@repositories=repository_status_rows();
  +{
@@ -3755,13 +4826,15 @@ sub status_payload {
    libera=>(!$NET{libera}{enabled}?'off':$NET{libera}{up}?'online':'offline'),
    undernet=>(!$NET{undernet}{enabled}?'off':$NET{undernet}{up}?'online':'offline'),
    targets=>\@targets,repo_routes=>repo_route_rows(),required_targets=>[required_target_ids()],
+   connections=>connection_snapshot(),
    heartbeat=>{idle_ping_seconds=>$CFG{irc_idle_ping},pong_timeout_seconds=>$CFG{irc_pong_timeout},timeouts=>$STATS{irc_heartbeat_timeouts}},
   },
   webhook=>webhook_state(),webhook_detail=>{last_reject_reason=>$STATE{last_hook_reject_reason}||'',last_reject_at=>$STATE{last_hook_reject_at}||0,duplicates=>$STATS{hook_dupe},suppressed=>$STATS{hook_suppressed},bad_signature=>$STATS{hook_bad_signature},bad_content_type=>$STATS{hook_bad_content_type},missing_headers=>$STATS{hook_missing_headers},invalid_json=>$STATS{hook_bad_json},wrong_repo=>$STATS{hook_wrong_repo},read_rejected=>$STATS{hook_read_rejected}},
-  github_api=>api_state(),github_actions=>actions_state(),ci_reliability=>{%{ci_reliability_summary()},repo=>$CFG{repo}},github_traffic=>{%{traffic_payload()},render_error=>$RUN{traffic_render_error}||''},github_account=>account_status_payload(),broadcast=>broadcast_payload(),
+  deduplication=>{poll=>$STATS{dedupe_poll},actions=>$STATS{dedupe_actions},ci_stale=>$STATS{dedupe_ci_stale}},
+  github_api=>api_state(),github_actions=>actions_state(),ci_reliability=>{%{ci_reliability_summary()},repo=>$CFG{repo}},github_traffic=>{%{traffic_payload()},render_error=>$RUN{traffic_render_error}||''},github_account=>account_status_payload(),broadcast=>broadcast_payload($queue),
   current_ci_failures=>current_ci_failure_count(),current_ci_health_failures=>current_ci_health_failure_count(),current_ci_branch_failures=>current_ci_branch_failure_count(),current_ci_running=>current_ci_running_count(),current_ci_expected=>current_ci_expected_count(),current_ci_flaky=>current_ci_flaky_count(),auth=>auth_short(),rss=>rss_state(),
-  health=>health_report(),http_listener=>{listening=>$RUN{listener}?1:0,started_at=>$RUN{http_listener_started}||0,error=>$RUN{http_listener_error}||'',bind=>$CFG{hook_bind},port=>$CFG{hook_port},last_at=>$RUN{http_last_at}||0,last_method=>$RUN{http_last_method}||'',last_path=>$RUN{http_last_path}||'',last_status=>$RUN{http_last_status}||0,root_post_alias=>$CFG{hook_root_alias}?1:0},state=>state_status(),ops_alerts=>{enabled=>$CFG{ops_alerts}?1:0,debounce_seconds=>$CFG{ops_debounce},degraded=>$STATS{ops_degraded_alerts},recovered=>$STATS{ops_recovery_alerts}},github_rate=>{remaining=>$RUN{rate_remaining},limit=>$RUN{rate_limit},reset=>$RUN{rate_reset},blocked_until=>$RUN{rate_block_until}||0,reason=>$RUN{rate_block_reason}||''},
-  queue=>scalar(@{$STATE{pending}}),queue_detail=>queue_snapshot(),history_count=>scalar(@{$STATE{history}}),last_event_source=>$STATE{last_event_source}||'',last_event_at=>$STATE{last_event_at}||0,
+  health=>health_report(),http_listener=>{listening=>$RUN{listener}?1:0,started_at=>$RUN{http_listener_started}||0,error=>$RUN{http_listener_error}||'',bind=>$CFG{hook_bind},port=>$CFG{hook_port},last_at=>$RUN{http_last_at}||0,last_method=>$RUN{http_last_method}||'',last_path=>$RUN{http_last_path}||'',last_status=>$RUN{http_last_status}||0,root_post_alias=>$CFG{hook_root_alias}?1:0},state=>state_status(),ops_alerts=>{enabled=>$CFG{ops_alerts}?1:0,debounce_seconds=>$CFG{ops_debounce},degraded=>$STATS{ops_degraded_alerts},recovered=>$STATS{ops_recovery_alerts}},github_rate=>{commit_cache_hits=>$STATS{commit_cache_hits},reserve_skips=>$STATS{reserve_skips},scan_aborts=>$STATS{scan_aborts},enrichment_reserve=>$CFG{enrich_reserve},remaining=>$RUN{rate_remaining},limit=>$RUN{rate_limit},reset=>$RUN{rate_reset},blocked_until=>$RUN{rate_block_until}||0,reason=>$RUN{rate_block_reason}||''},
+  queue=>scalar(@{$STATE{pending}}),queue_detail=>$queue,history_count=>scalar(@{$STATE{history}}),last_event_source=>$STATE{last_event_source}||'',last_event_at=>$STATE{last_event_at}||0,
   counters=>{
    webhook=>{received=>$STATS{hook_received},valid=>$STATS{hook_valid},sent=>$STATS{hook_sent},duplicates=>$STATS{hook_dupe},suppressed=>$STATS{hook_suppressed},rejected=>$STATS{hook_invalid},bad_signature=>$STATS{hook_bad_signature},bad_content_type=>$STATS{hook_bad_content_type},missing_headers=>$STATS{hook_missing_headers},invalid_json=>$STATS{hook_bad_json},wrong_repo=>$STATS{hook_wrong_repo},read_rejected=>$STATS{hook_read_rejected},disabled=>$STATS{hook_disabled_requests}},
    github_poll=>{runs=>$STATS{poll_runs},pages=>$STATS{poll_pages},gaps=>$STATS{poll_gap},new=>$STATS{poll_new},sent=>$STATS{poll_sent},not_modified=>$STATS{poll_not_modified},errors=>$STATS{poll_errors},commit_enrichment_enabled=>$CFG{commit_enrich}?1:0,commit_enrichment_max_per_scan=>$CFG{commit_enrich_max},commit_enrichment_requests=>$STATS{push_enrich_requests},commit_enriched=>$STATS{push_enriched},commit_enrichment_errors=>$STATS{push_enrich_errors},commit_enrichment_skipped=>$STATS{push_enrich_skipped}},
@@ -3781,6 +4854,18 @@ sub prom_escape {
 }
 sub prometheus_metrics {
  my$q=queue_snapshot();my$limited=github_rest_allowed()?0:1;my@out;my$tr=traffic_summary_data();my$aud=traffic_audience_summary();my$latest=traffic_latest_snapshot();my$closed=traffic_last_closed_snapshot();my$hist=traffic_history_summary();my$acct=account_summary();
+ for my $key(qw(commit_cache_hits reserve_skips scan_aborts dedupe_poll dedupe_actions dedupe_ci_stale)){
+  my $metric="githubwatch_github_".$key."_total";
+  push @out,"# TYPE $metric counter","$metric $STATS{$key}";
+ }
+ my $links=connection_snapshot();
+ for my $key(qw(connected_seconds reconnect_in_seconds pong_pending last_pong_at heartbeat_timeouts_total unexpected_pongs_total disconnects_total)){
+  my $metric="githubwatch_irc_connection_$key";
+  push @out,"# TYPE $metric ".($key=~/_total$/?'counter':'gauge');
+  for my $id(sort keys %$links){
+   push @out,$metric.'{network="'.prom_escape($id).'"} '.$links->{$id}{$key};
+  }
+ }
  push@out,'# HELP githubwatch_info IRC GitWatch build information';
  push@out,'# TYPE githubwatch_info gauge';
  push@out,'githubwatch_info{version="'.prom_escape(VERSION).'",repo="'.prom_escape($REPOS[0]{name}).'",account="'.prom_escape($CFG{account}).'"} 1';
@@ -3795,16 +4880,26 @@ sub prometheus_metrics {
  for my$t(enabled_targets()){push@out,'githubwatch_irc_target_configured{network="'.prom_escape($t->{net}{id}).'",channel="'.prom_escape($t->{channel}).'"} 1'}
  push@out,'# TYPE githubwatch_irc_target_joined gauge';
  for my$t(enabled_targets()){my$c=channel_config($t->{net},$t->{channel});push@out,'githubwatch_irc_target_joined{network="'.prom_escape($t->{net}{id}).'",channel="'.prom_escape($t->{channel}).'"} '.($c&&$c->{joined}?1:0)}
+ for my $field (qw(capacity obligations partial_events overdue age_warn_seconds)){
+  push @out,"# TYPE githubwatch_queue_$field gauge","githubwatch_queue_$field ".$q->{$field};
+ }
+ for my $field (qw(events obligations oldest_seconds)){
+  my $metric="githubwatch_queue_repo_$field";
+  push @out,"# TYPE $metric gauge";
+  for my $repo (sort keys %{$q->{by_repo}}){
+   push @out,$metric.'{repo="'.prom_escape($repo).'"} '.$q->{by_repo}{$repo}{$field};
+  }
+ }
  push@out,'# TYPE githubwatch_queue_items gauge';push@out,'githubwatch_queue_items '.$q->{total};
  push@out,'# TYPE githubwatch_queue_pending gauge';
  for my$n(enabled_nets()){push@out,'githubwatch_queue_pending{network="'.prom_escape($n->{id}).'"} '.int($q->{$n->{id}}||0)}
  push@out,'# TYPE githubwatch_queue_target_pending gauge';
- for my$t(enabled_targets()){my$m=$t->{metric};push@out,'githubwatch_queue_target_pending{network="'.prom_escape($t->{net}{id}).'",channel="'.prom_escape($t->{channel}).'"} '.int($q->{$m}||0)}
- push@out,'# TYPE githubwatch_queue_oldest_seconds gauge';push@out,'githubwatch_queue_oldest_seconds '.($q->{oldest_at}?int(time-$q->{oldest_at}):0);
+ for my$t(enabled_targets()){push@out,'githubwatch_queue_target_pending{network="'.prom_escape($t->{net}{id}).'",channel="'.prom_escape($t->{channel}).'"} '.int($q->{by_target}{$t->{id}}{pending})}
+ push@out,'# TYPE githubwatch_queue_oldest_seconds gauge';push@out,'githubwatch_queue_oldest_seconds '.$q->{oldest_seconds};
  push@out,'# TYPE githubwatch_queue_pending_oldest_seconds gauge';
- for my$n(enabled_nets()){my$k=$n->{id}.'_oldest_at';push@out,'githubwatch_queue_pending_oldest_seconds{network="'.prom_escape($n->{id}).'"} '.($q->{$k}?int(time-$q->{$k}):0)}
+ for my$n(enabled_nets()){my$k=$n->{id}.'_oldest_at';push@out,'githubwatch_queue_pending_oldest_seconds{network="'.prom_escape($n->{id}).'"} '.queue_age_seconds($q->{$k},int(time))}
  push@out,'# TYPE githubwatch_queue_target_oldest_seconds gauge';
- for my$t(enabled_targets()){my$k=$t->{metric}.'_oldest_at';push@out,'githubwatch_queue_target_oldest_seconds{network="'.prom_escape($t->{net}{id}).'",channel="'.prom_escape($t->{channel}).'"} '.($q->{$k}?int(time-$q->{$k}):0)}
+ for my$t(enabled_targets()){push@out,'githubwatch_queue_target_oldest_seconds{network="'.prom_escape($t->{net}{id}).'",channel="'.prom_escape($t->{channel}).'"} '.$q->{by_target}{$t->{id}}{oldest_seconds}}
  push@out,'# TYPE githubwatch_broadcast_target_deliveries_total counter';
  push@out,'# TYPE githubwatch_broadcast_target_last_delivery_timestamp gauge';
  for my$t(enabled_targets()){
@@ -3880,7 +4975,7 @@ sub prometheus_metrics {
   ['githubwatch_account_polls_total',$STATS{account_polls}],['githubwatch_account_pages_total',$STATS{account_pages}],['githubwatch_account_not_modified_total',$STATS{account_not_modified}],['githubwatch_account_errors_total',$STATS{account_errors}],['githubwatch_account_repositories_seen_total',$STATS{account_repos_seen}],['githubwatch_account_changes_detected_total',$STATS{account_changes_detected}],
   ['githubwatch_irc_heartbeat_pings_total',$STATS{irc_heartbeat_pings}],['githubwatch_irc_heartbeat_timeouts_total',$STATS{irc_heartbeat_timeouts}],['githubwatch_irc_join_retries_total',$STATS{irc_join_retries}],['githubwatch_irc_join_rejects_total',$STATS{irc_join_rejects}],['githubwatch_http_listener_starts_total',$STATS{http_listener_starts}],
   ['githubwatch_irc_undernet_sent_total',$STATS{irc_undernet_sent}],['githubwatch_irc_undernet_teuk_sent_total',$STATS{irc_undernet_teuk_sent}],['githubwatch_irc_undernet_miaw_sent_total',$STATS{irc_undernet_miaw_sent}],
-  ['githubwatch_rss_polls_total',$STATS{rss_polls}],['githubwatch_rss_errors_total',$STATS{rss_errors}],['githubwatch_queue_dropped_total',$STATS{queue_dropped}],['githubwatch_state_backups_total',$STATS{state_backups}],['githubwatch_state_recoveries_total',$STATS{state_recoveries}],['githubwatch_state_save_errors_total',$STATS{state_save_errors}],['githubwatch_ops_degraded_alerts_total',$STATS{ops_degraded_alerts}],['githubwatch_ops_recovery_alerts_total',$STATS{ops_recovery_alerts}],['githubwatch_rate_limit_hits_total',$STATS{rate_limit_hits}],
+  ['githubwatch_rss_polls_total',$STATS{rss_polls}],['githubwatch_rss_errors_total',$STATS{rss_errors}],['githubwatch_queue_partial_dropped_total',$STATS{queue_partial_dropped}],['githubwatch_queue_dropped_total',$STATS{queue_dropped}],['githubwatch_state_backups_total',$STATS{state_backups}],['githubwatch_state_recoveries_total',$STATS{state_recoveries}],['githubwatch_state_save_errors_total',$STATS{state_save_errors}],['githubwatch_ops_degraded_alerts_total',$STATS{ops_degraded_alerts}],['githubwatch_ops_recovery_alerts_total',$STATS{ops_recovery_alerts}],['githubwatch_rate_limit_hits_total',$STATS{rate_limit_hits}],
  );
  for my$c(@c){push@out,'# TYPE '.$c->[0].' counter';push@out,$c->[0].' '.int($c->[1]||0)}
  join("\n",@out)."\n";
@@ -4165,17 +5260,38 @@ sub handle_hook {
 
  with_repo_context($spec,sub{
   $STATS{hook_valid}++;$STATE{last_hook_ok}=time;$STATE{last_hook_event}=$event;$STATE{deliveries}{$delivery}=time;
-  note_ci_default_branch(ref($p->{repository})eq'HASH'?($p->{repository}{default_branch}||''):'');
+  my $branch=ref($p->{repository})eq'HASH'?($p->{repository}{default_branch}||''):'';
+  note_ci_default_branch($branch) if $event ne 'workflow_run';
   if($event eq'ping'){save_state();http_reply($c,200,'pong');return 1}
   if(!public_event($event)||!supported_hook_event($event)){$STATS{hook_suppressed}++;save_state();http_reply($c,202,'accepted but hidden');return 1}
 
-  my$n=normalize_hook($event,$p);kick_actions()if($n->{kind}||'')eq'push';
-  if(($n->{kind}||'')eq'ci'){
-   update_running_ci_event($n,1);
-   my$recovered=ci_track_state($n);track_ci_flap($n,1);$STATS{actions_recoveries}++ if$recovered;kick_actions()
-  }
+  my$n=normalize_hook($event,$p);
   my$f=fingerprint($n);
-  if($STATE{fingerprints}{$f}){$STATS{hook_dupe}++;save_state();http_reply($c,200,'already seen');return 1}
+  my $ci=($n->{kind}||'') eq 'ci';
+  my $observed=$ci ? ci_observations() : undef;
+  my $stale=$ci && ci_obsolete($n,$observed);
+  if($STATE{fingerprints}{$f} || $stale){
+   $STATS{dedupe_ci_stale}++ if $stale;
+   $STATS{hook_dupe}++;save_state();http_reply($c,200,'already seen');return 1;
+  }
+  kick_actions() if ($n->{kind}||'') eq 'push';
+  if($ci){
+   update_running_ci_event($n,1);
+   if(($n->{action}||'') eq 'completed'){
+    my $run={%{$p->{workflow_run}},status=>'completed',workflow_id=>$n->{workflow_id}};
+    record_ci_run_history([$run]);
+    if(ci_historical($n,$observed)){
+     $STATS{dedupe_ci_stale}++;$STATS{hook_suppressed}++;
+     $STATE{fingerprints}{$f}=time;save_state();
+     http_reply($c,202,'historical result recorded');return 1;
+    }
+    note_last_ci($n);
+    my$recovered=ci_track_state($n);track_ci_flap($n,1);
+    $STATS{actions_recoveries}++ if$recovered;
+   }
+   note_ci_default_branch($branch);
+   kick_actions();
+  }
   expect_ci_for_push($n)if($n->{kind}||'')eq'push';
   $STATE{fingerprints}{$f}=time;
   if(!webhook_event_should_announce($n)){$STATS{hook_suppressed}++;save_state();http_reply($c,202,'accepted but not announced');return 1}
@@ -4237,6 +5353,7 @@ sub repository_maintenance_once {
 }
 sub maintenance_once {
  my($rss_fresh)=@_;my$now=time;
+ if($RUN{auth_retry} && github_rest_allowed()){auth_check();return 1}
  return 1 if check_ops_alerts();
 
  # Round-robin repository turns prevent a busy Actions or traffic catch-up on
@@ -4946,14 +6063,138 @@ sub state_fixture_check_cli {
  print 'failed checks: '.join(',',map{$checks[$_][0]}@bad)."\n"if$bad;
  $bad?1:0;
 }
+# Test mode only. All GitHub clients share this scripted, offline transport.
+sub quota_fixture_cli {
+ return 65 if -e $CFG{state_file} || @REPOS<2;
+ my (%checks,@requests,@responses);
+ my $check=sub { $checks{$_[0]}=$_[1]?1:0 };
+ my $reply=sub {
+  my($status,$data,$headers)=@_;
+  +{status=>$status,success=>$status==200?1:0,reason=>'fixture',headers=>$headers||{},content=>encode_json($data)};
+ };
+ no warnings 'redefine';
+ local *logmsg=sub {};
+ local *HTTP::Tiny::get=sub {
+  my($self,$url,$opts)=@_;
+  push @requests,[$url,$opts->{headers}{'If-None-Match'}//''];
+  die "unexpected request\n" unless @responses;
+  shift @responses;
+ };
+ my $resume=sub { $RUN{rate_block_until}=time-1;github_rest_allowed() };
+ my $now=int(time);
+ $CFG{rate_safety}=2;
+ my $zero={'x-ratelimit-remaining'=>'0','x-ratelimit-reset'=>$now+300};
+ note_rate_limit($reply->(429,{}, {%$zero,'retry-after'=>5}),'test',1);
+ $check->('primary-longer',$RUN{rate_block_until}==$now+302);
+ note_rate_limit($reply->(429,{}, {'retry-after'=>10}),'test',1);
+ $check->('no-shortening',$RUN{rate_block_until}==$now+302);
+ $resume->();
+ $check->('no-stale-headers',!note_rate_limit($reply->(403,{}),'test',1) && github_rest_allowed());
+ note_rate_limit($reply->(429,{}, {%$zero,'retry-after'=>400}),'test',1);
+ $check->('retry-longer',$RUN{rate_block_until}>=$now+402);
+ $resume->();
+ $CFG{actions_enabled}=$CFG{poll_enabled}=$CFG{traffic_enabled}=1;
+ $CFG{token}='fixture';
+ my $busy=$reply->(429,{}, {'retry-after'=>60});
+ @responses=($busy);
+ auth_check();
+ $check->('auth-paused',@requests==1 && $RUN{auth_retry} && !github_rest_allowed());
+ auth_check();$check->('blocked-auth',@requests==1);
+ $resume->();
+ @responses=($reply->(200,{login=>'fixture'}),$busy);
+ my $rss=0;maintenance_once(\$rss);
+ $check->('probe-stop',@requests==3 && !github_rest_allowed() && !$RUN{auth_retry});
+ $check->('auth-preserved',$RUN{token} eq 'fixture' && $RUN{actions_auth_mode} ne 'anonymous-fallback');
+ $resume->();
+ @responses=($reply->(403,{message=>'secondary rate limit'}));
+ traffic_fetch_stage('clones');
+ $check->('traffic-limited',!github_rest_allowed() && $RUN{traffic_permission} ne 'forbidden');
+ $resume->();
+ @responses=($reply->(403,{message=>'access denied'}));
+ traffic_fetch_stage('clones');
+ $check->('traffic-denied',github_rest_allowed() && $RUN{traffic_permission} eq 'forbidden');
+ $CFG{traffic_enabled}=0;
+ $CFG{enrich_reserve}=10;$CFG{commit_enrich}=1;
+ update_rate($reply->(200,{}, {'x-ratelimit-remaining'=>10,'x-ratelimit-reset'=>$now+300}));
+ my $push=sub { +{kind=>'push',sha=>'a'x40,repo=>$REPOS[$_[0]]{name},title=>''} };
+ my $budget=1;
+ $check->('reserve',!enrich_poll_push($push->(0),undef,\$budget) && $budget==1 && $STATS{reserve_skips}==1);
+ $check->('core-available',github_rest_allowed());
+ my $before=@requests;
+ my $ci={kind=>'workflow',id=>32,repo=>$CFG{repo},conclusion=>'failure',name=>'CI',ref=>'main',actor=>'fixture'};
+ push @{$STATE{ci_enrich_pending}},{event=>$ci,created=>time};
+ process_ci_enrichment();
+ $check->('ci-base-delivered',!@{$STATE{ci_enrich_pending}} && @requests==$before && @{$STATE{pending}}==1 && $STATS{reserve_skips}==2);
+ $RUN{rate_reset}=$now-1;
+ @responses=($reply->(200,{commit=>{message=>'first'}}),$reply->(200,{commit=>{message=>'second'}}));
+ my $n=@requests;
+ my $a=$push->(0);enrich_poll_push($a,undef,\$budget);
+ $check->('reserve-expired',$budget==0 && $a->{title} eq 'first');
+ for(1..9){enrich_poll_push($push->(0),undef,\$budget)}
+ $check->('cache-nine',@requests==$n+1 && $STATS{commit_cache_hits}==9);
+ my $b=$push->(1);enrich_poll_push($b);
+ $check->('cache-scope',$b->{title} eq 'second' && @requests==$n+2);
+ my $short=$push->(0);$short->{sha}='abcdef1';
+ enrich_poll_push($short,$reply->(200,{commit=>{message=>'short'}}));
+ $check->('short-uncached',!exists $commit_titles{lc($short->{repo}.':abcdef1')});
+ my $bad=$push->(0);$bad->{sha}='d'x40;
+ enrich_poll_push($bad,$reply->(500,{}));
+ $check->('failure-uncached',!exists $commit_titles{lc($bad->{repo}.':'.$bad->{sha})});
+ for(1..257){
+  my $item=$push->(0);$item->{sha}=sprintf('%040x',$_);
+  enrich_poll_push($item,$reply->(200,{commit=>{message=>'bounded'}}));
+ }
+ $check->('cache-bound',keys(%commit_titles)==256 && @commit_order==256 && !exists $commit_titles{lc($a->{repo}.':'.$a->{sha})});
+ $CFG{actions_per_page}=2;$CFG{actions_max_pages}=$CFG{events_max_pages}=3;
+ my $fresh=0;
+ my $disk=sub {open my $f,'<:raw',$CFG{state_file} or die $!;local $/;decode_json(<$f>)};
+ for my $family(qw(events actions)){
+  my $ev=$family eq 'events';
+  my $key=$ev?'etag':'actions_etag';
+  my $scan=$family.'_scan';
+  my $first=sub {
+   if($ev){$RUN{next_poll}=0;reconcile(\$fresh)}
+   else{$RUN{actions_next}=0;reconcile_actions(\$fresh)}
+  };
+  my $next=sub { $ev?continue_events_scan(\$fresh):continue_actions_scan(\$fresh) };
+  my $items=$ev?[map {+{id=>$_,type=>'WatchEvent',actor=>{login=>'fixture'}}} 1..100]:
+   {workflow_runs=>[map {+{id=>$_,name=>'CI',status=>'completed',conclusion=>'success'}} 1..2]};
+  my $page=$reply->(200,$items,{etag=>'new',link=>'<https://api.github.com/fixture?page=2>; rel="next"'});
+  $STATE{$key}='old';
+  @responses=($page,$reply->(500,{}),$page,$reply->(200,$ev?[]:{workflow_runs=>[]},{etag=>'page2'}),$reply->(304,{}));
+  $first->();
+  $check->("$family.staged",$RUN{$scan} && $STATE{$key} eq 'old');
+  save_state();
+  $check->("$family.disk-old",$disk->()->{$key} eq 'old');
+  $next->();
+  $check->("$family.abort",!$RUN{$scan} && $STATE{$key} eq 'old' && !$requests[-1][1]);
+  $first->();
+  $check->("$family.retry",$requests[-1][1] eq 'old');
+  $next->();
+  $check->("$family.commit",!$RUN{$scan} && $STATE{$key} eq 'new' && $disk->()->{$key} eq 'new');
+  my $queued=@{$STATE{pending}};
+  $first->();
+  $check->("$family.304",$requests[-1][1] eq 'new' && @{$STATE{pending}}==$queued && !@responses);
+  @responses=($reply->(200,$ev?[]:{workflow_runs=>[]}));
+  $first->();
+  $check->("$family.clear-old",$STATE{$key} eq '' && $disk->()->{$key} eq '');
+ }
+ $STATE{etag}='primary';$STATE{actions_etag}='primary-ci';
+ $check->('other-repo',with_repo_context($REPOS[1],sub{!$STATE{etag} && !$STATE{actions_etag}}));
+ $check->('restored-repo',$STATE{etag} eq 'primary' && $STATE{actions_etag} eq 'primary-ci');
+ $check->('abort-counter',status_payload()->{github_rate}{scan_aborts}==2);
+ $check->('metrics',prometheus_metrics()=~/githubwatch_github_commit_cache_hits_total 9\b/);
+ print encode_json(\%checks)."\n";return 0;
+}
 sub reconciliation_test_fixture_cli {
  my($path,$mode,$repo_name)=@_;
  if(env_text('IRC_GITWATCH_TEST_MODE','')ne'1'){
   print STDERR "reconciliation fixture runner is available only in explicit test mode\n";
   return 64;
  }
- if(!defined$path||$path eq''||!defined$mode||$mode!~/^(?:baseline|incremental)$/){
-  print STDERR "usage: ".APP_NAME." --reconciliation-test-fixture FILE baseline|incremental [repository]\n";
+ return quota_fixture_cli() if ($mode//'') eq 'quota';
+ if(!defined$path||$path eq''||!defined$mode||$mode!~/^(?:baseline|incremental|actions|actions-baseline)$/){
+  print STDERR "usage: ".APP_NAME." --reconciliation-test-fixture FILE baseline|incremental|actions|actions-baseline [repository]\n";
   return 64;
  }
  open my$fh,'<:raw',$path or do{print STDERR "cannot read $path: $!\n";return 66};
@@ -4965,7 +6206,9 @@ sub reconciliation_test_fixture_cli {
  }
  load_state();my$spec=repo_spec_query($repo_name//'');if(!$spec){print STDERR "unknown configured repository\n";return 64}
  my$out=with_repo_context($spec,sub{
-  my$fresh=$mode eq'baseline'?1:0;process_events_batch(\$fresh,$events);
+  my$fresh=$mode=~/baseline$/?1:0;
+  if($mode=~/^actions/){$CFG{actions_enrich}=0;process_actions_batch(\$fresh,$events)}
+  else{process_events_batch(\$fresh,$events)}
   my@pending_sources=map{clean($_->{source}||'')}@{$STATE{pending}};my@pending_texts=map{plain_irc($_->{text}||'')}@{$STATE{pending}};my@pending_targets;
   for my$item(@{$STATE{pending}}){my$targets=ref($item->{targets})eq'ARRAY'?$item->{targets}:[];push@pending_targets,[map{clean($_)}@$targets]}
   my@history_sources=map{clean($_->{source}||'')}@{$STATE{history}};
@@ -5001,7 +6244,7 @@ sub delivery_test_summary {
 sub routing_test_step_cli {
  my($phase,$wire_dir)=@_;
  if(env_text('IRC_GITWATCH_TEST_MODE','')ne'1'){print STDERR "routing runner requires explicit test mode\n";return 64}
- if(!defined($phase)||$phase!~/\A(?:seed|global|inspect|partial|deliver|commands)\z/||!defined($wire_dir)||$wire_dir!~m{^/}||!-d$wire_dir){print STDERR "invalid routing fixture arguments\n";return 64}
+ if(!defined($phase)||$phase!~/\A(?:seed|global|inspect|partial|deliver|commands|pressure)\z/||!defined($wire_dir)||$wire_dir!~m{^/}||!-d$wire_dir){print STDERR "invalid routing fixture arguments\n";return 64}
  return 1 if config_check();load_state();$CFG{send_interval}=0;$CFG{cmd_cooldown}=0;
  if($phase eq'seed'){
   return 65 if@{$STATE{pending}}||@{$STATE{broadcast_history}};
@@ -5010,6 +6253,16 @@ sub routing_test_step_cli {
    my$e={kind=>'push',repo=>$spec->{name},actor=>'fixture',ref=>'main',sha=>'abc123',count=>1,title=>'ROUTING-MARKER',url=>"https://github.com/$spec->{name}/commit/abc123"};
    enqueue(format_event($e),$src[$i++%3],1,$e->{repo});1;
   })}
+ }elsif($phase eq'pressure'){
+  return 65 if @{$STATE{pending}};
+  enqueue("pressure-$_",'rss',1) for 1..MAX_PENDING;
+  my ($first,$second)=current_target_ids();
+  return 65 unless $second;
+  my $head=$STATE{pending}[0];
+  $head->{delivered}{$first}=int(time);
+  $RUN{delivery_receipts}{$second}={item_id=>$head->{id},confirm_at=>time+5};
+  enqueue('overflow','rss',1);
+  settle_irc_deliveries(time+10);
  }elsif($phase eq'global'){enqueue('ROUTING-FORUM','rss',1);enqueue('ROUTING-OPS','ops',1)}
  elsif($phase ne'inspect'){
   my@handles;
@@ -5018,7 +6271,7 @@ sub routing_test_step_cli {
    my$path="$wire_dir/$net->{id}.wire";
    open my$fh,'>:raw',$path or return 66;$fh->autoflush(1);push@handles,$fh;
    $net->{socket}=$fh;$net->{up}=1;$net->{next_send}=0;$_->{joined}=1 for net_channels($net);
-   if($phase eq'commands'){for my$ch(net_channels($net)){command($net,'fixture',$ch->{name},'!github watch');command($net,'fixture',$ch->{name},'!github routes')}}
+   if($phase eq'commands'){for my$ch(net_channels($net)){command($net,'fixture',$ch->{name},'!github watch');command($net,'fixture',$ch->{name},'!github routes');command($net,'fixture',$ch->{name},'!github queue')}}
   }
   if($phase ne'commands'){
    for(1..MAX_PENDING*scalar(enabled_targets())+1){
@@ -5029,18 +6282,124 @@ sub routing_test_step_cli {
   $_->{socket}=undef for enabled_nets();close$_ for@handles;
  }
  save_state();
- print encode_json({pending=>[map{{%$_}}@{$STATE{pending}}],routes=>repo_route_rows(),audit=>$STATE{broadcast_history},stats=>{map{($_=>$STATS{$_})}qw(broadcast_enqueued broadcast_completed broadcast_delivery_attempts)},status=>status_payload(),sent=>$STATE{delivery_stats}})."\n";
+ print encode_json({pending=>[map{{%$_}}@{$STATE{pending}}],metrics=>prometheus_metrics(),routes=>repo_route_rows(),audit=>$STATE{broadcast_history},stats=>{map{($_=>$STATS{$_})}qw(broadcast_enqueued broadcast_completed broadcast_delivery_attempts)},status=>status_payload(),sent=>$STATE{delivery_stats}})."\n";
  0;
+}
+# Local socket pairs exercise the actual registration and runtime readers.
+sub connection_test_step {
+ require Socket;
+ local $SIG{ALRM}=sub { die "connection fixture timeout\n" };
+ alarm 8;
+ my %checks;
+ my $check=sub { $checks{$_[0]}=$_[1]?1:0 };
+ my $link=sub {
+  socketpair(my $client,my $server,Socket::AF_UNIX(),Socket::SOCK_STREAM(),0) or die $!;
+  $server->autoflush(1);
+  return ($client,$server);
+ };
+ $CFG{startup_announce}=0;
+ $CFG{irc_idle_ping}=30;
+ $CFG{irc_pong_timeout}=15;
+ $CFG{reconnect_stable}=60;
+ $CFG{reconnect_max}=40;
+ my $net=$NET{epiknet};
+ my $nick=$net->{nick};
+ my ($ch)=net_channels($net);
+ my ($client,$server)=$link->();
+ $net->{tls}=0;
+ $net->{sasl_account}=$net->{sasl_password}='';
+ $net->{reconnect_delay}=20;
+ {
+  no warnings 'redefine';
+  local *irc_open_socket=sub { $client };
+  print {$server} ":srv 001 $nick :Welcome\r\n:$nick!u\@h JOIN :$ch->{name}\r\nPING :after-join\r\n";
+  $check->('registration',irc_connect($net) && $ch->{joined});
+ }
+ $check->('coalesced',$net->{buf} eq "PING :after-join\r\n");
+ read_irc($net) if $net->{buf}=~/\n/;
+ my $wire='';
+ sysread($server,$wire,8192);
+ $check->('pong-wire',$wire=~/PONG :after-join\r\n/);
+ my $feed=sub { print {$server} $_[0]."\r\n";read_irc($net) };
+ $net->{last_rx}=time-50;
+ heartbeat_once();
+ my $token=$net->{ping_token};
+ $check->('ping',$net->{pong_deadline} && length $token);
+ $feed->(":srv NOTICE $nick :still here");
+ $check->('notice-not-pong',$net->{pong_deadline});
+ $feed->(":srv PONG srv :stale");
+ $check->('stale-pong',$net->{pong_deadline} && $net->{unexpected_pongs}==1);
+ print {$server} "\@time=fixture :srv PONG srv :";
+ read_irc($net);
+ $check->('fragment-retained',$net->{pong_deadline} && length $net->{buf});
+ $feed->($token);
+ $check->('valid-pong',!$net->{pong_deadline} && $net->{last_pong_at});
+ $net->{last_rx}=time-50;heartbeat_once();
+ $check->('fresh-token',$net->{ping_token} ne $token);
+ $feed->("PONG :$net->{ping_token}");
+ $check->('short-pong',!$net->{pong_deadline});
+ $feed->(":other!u\@h PRIVMSG $ch->{name} :text 474 $nick $ch->{name} :example");
+ $check->('chat-is-not-numeric',$net->{up} && $ch->{joined});
+ enqueue('local test','rss',1);
+ drain_queue();settle_irc_deliveries(time+100);
+ $check->('single-count',$STATS{irc_epiknet_sent}==1);
+ enqueue('pending','rss',1);
+ drain_queue();
+ $check->('live-receipt',delivery_receipt('epiknet'));
+ $net->{last_rx}=time-50;heartbeat_once();
+ $net->{pong_deadline}=time-1;heartbeat_once();
+ $check->('timeout',!$net->{up} && !$ch->{joined} && $net->{heartbeat_timeouts}==1);
+ $check->('retained',!delivery_receipt('epiknet') && queue_snapshot()->{by_target}{epiknet}{pending}==1);
+ $check->('backoff',$net->{reconnect_delay}==40 && $net->{next_reconnect}>time);
+ irc_disconnect($net,'duplicate');
+ $check->('idempotent',$net->{disconnects}==1);
+ my $state=status_payload()->{irc}{connections}{epiknet};
+ $check->('status',$state->{reconnect_in_seconds}>0 && $state->{disconnects_total}==1 && !$state->{pong_pending});
+ $check->('metrics',prometheus_metrics()=~/githubwatch_irc_connection_heartbeat_timeouts_total\{network="epiknet"\} 1\b/);
+ ($client,$server)=$link->();
+ connection_ready($net,$client,'');
+ $check->('flap-preserved',$net->{reconnect_delay}==40 && !$net->{next_reconnect});
+ $net->{connected_at}=time-120;
+ close $server;read_irc($net);
+ $check->('eof-clean',!$net->{socket} && !$net->{ping_token} && !$net->{buf});
+ $check->('stable-reset',$net->{reconnect_delay}==20 && !$net->{up});
+ $net=$NET{undernet};$nick=$net->{nick};
+ my ($first,$second)=net_channels($net);
+ ($client,$server)=$link->();$client->autoflush(1);
+ $CFG{reconnect_stable}=0;$net->{reconnect_delay}=40;
+ connection_ready($net,$client,'');
+ $check->('legacy-reset',$net->{reconnect_delay}==10);
+ $_->{joined}=1 for ($first,$second);
+ drain_queue();drain_queue();
+ my $tid=delivery_target_id($net,$second->{name});
+ my $other=delivery_target_id($net,$first->{name});
+ $check->('two-receipts',delivery_receipt($tid) && delivery_receipt($other));
+ $feed->(":srv 442 $nick $second->{name} :not on channel");
+ $check->('442-local',$net->{up} && $first->{joined} && !$second->{joined} && !$second->{plain_only});
+ $check->('442-receipts',!delivery_receipt($tid) && delivery_receipt($other));
+ settle_irc_deliveries(time+100);
+ $check->('442-pending',queue_snapshot()->{by_target}{$tid}{pending}==2);
+ $check->('join-delay',$second->{next_join}>time && !rejoin_channels_once());
+ $second->{next_join}=0;rejoin_channels_once();
+ sysread($server,$wire,8192);
+ $check->('join-wire',index($wire,"JOIN $second->{name}")>=0 && index($wire,"JOIN $first->{name}")<0);
+ $feed->(":$nick!u\@h JOIN :$second->{name}");
+ $check->('joined',$second->{joined} && !$second->{next_join});
+ drain_queue();drain_queue();settle_irc_deliveries(time+100);
+ $check->('resume',queue_snapshot()->{by_target}{$tid}{pending}==1);
+ alarm 0;
+ print encode_json(\%checks)."\n";return 0;
 }
 sub delivery_test_step_cli {
  my($phase,$wire_dir)=@_;
  if(env_text('IRC_GITWATCH_TEST_MODE','')ne'1'){
   print STDERR "delivery fixture runner is available only in explicit test mode\n";return 64;
  }
- if(!defined$phase||$phase!~/^(?:seed|partial|reject-secondary|startup-reject|startup-double-reject|resume)$/||!defined$wire_dir||$wire_dir!~m{^/}||!-d$wire_dir){
-  print STDERR "usage: ".APP_NAME." --delivery-test-step seed|partial|reject-secondary|startup-reject|startup-double-reject|resume /absolute/wire-directory\n";return 64;
+ if(!defined$phase||$phase!~/^(?:connection|seed|partial|reject-secondary|startup-reject|startup-double-reject|resume)$/||!defined$wire_dir||$wire_dir!~m{^/}||!-d$wire_dir){
+  print STDERR "usage: ".APP_NAME." --delivery-test-step connection|seed|partial|reject-secondary|startup-reject|startup-double-reject|resume /absolute/wire-directory\n";return 64;
  }
  load_state();$CFG{send_interval}=0;
+ return connection_test_step() if $phase eq'connection';
  if($phase eq'seed'){
   if(@{$STATE{pending}}||@{$STATE{broadcast_history}}){print STDERR "delivery seed requires an empty state\n";return 65}
   enqueue('IRC-GITWATCH-DELIVERY-RESUME','hook',1);save_state();

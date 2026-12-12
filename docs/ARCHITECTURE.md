@@ -21,9 +21,25 @@ One ordered repository registry drives the daemon. `GITHUB_REPO` is the primary 
 
 The reconciliation contract is restart-safe: webhook and polling observations of the same push converge on one fingerprint and one announcement, while a genuinely new polling event remains eligible. A new polling-only push whose Events payload omits commits may receive one commit-subject lookup after fingerprint deduplication. The lookup shares the existing GitHub rate-limit circuit and is never part of signed webhook admission; failure preserves the SHA-only announcement. Public fixtures exercise both the overlap and catch-up paths without a GitHub connection.
 
+R4 resolves repository names to their configured spelling when computing fingerprints.
+Push refs retain their original case. A different SHA or ref is a distinct push.
+The existing 48-hour fingerprint window (up to 1,500 records) still applies.
+Comment creation keeps its earlier identity. Edits use a digest of the update
+timestamp and body, and deletion is a distinct action. The digest does not
+require persisting the comment body.
+
+Completed CI attempts are consulted before applying transitions, so an old
+attempt cannot end a newer rerun or reopen a resolved failure. The Actions
+poll cursor is advanced by polling alone. For distinct runs in the same workflow
+and branch scope, an earlier GitHub completion time than one already retained
+is historical. Historical results can enter reliability history without changing
+current health or sending a new alert. Missing or equal timestamps cannot establish
+cross-run ordering. The optional github_at field preserves source timestamps.
+Older history without this field still provides attempt-level protection.
+
 GitHub Actions, repository traffic, public account inventory and RSS each have independent adaptive schedules. Exactly one maintenance family advances per event-loop turn so an optional slow source does not monopolize local HTTP or IRC work.
 
-Completed Actions runs are normalized into a separate bounded history (30 days, at most 500 runs) during the existing Actions scan. Reliability and incident summaries are computed from that local state, so dashboard, IRC, JSON and Prometheus consumers do not create additional GitHub traffic. The same Actions responses and signed webhook payloads teach each repository context its default branch. An unresolved workflow/ref on that branch is health-impacting; an unresolved short-lived branch remains observable but non-blocking. An explicit health-branch list takes precedence, and an unknown branch identity preserves the conservative all-blocking behavior.
+Completed Actions runs are normalized into a separate bounded history (30 days, at most 500 runs) from both completed workflow_run hooks and Actions scans. Reliability and incident summaries are computed from that local state, so dashboard, IRC, JSON and Prometheus consumers do not create additional GitHub traffic. The same Actions responses and signed webhook payloads teach each repository context its default branch. An unresolved workflow/ref on that branch is health-impacting; an unresolved short-lived branch remains observable but non-blocking. An explicit health-branch list takes precedence, and an unknown branch identity preserves the conservative all-blocking behavior.
 
 ## Delivery invariant
 

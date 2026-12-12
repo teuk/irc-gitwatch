@@ -2,6 +2,51 @@
 
 All notable changes are documented here. The project follows semantic intent while the original production version number is retained for the first public release.
 
+## Unreleased
+
+### 0.38-rc4
+
+- Expose concurrent CI, API and overdue queue incidents separately, with direct links and filters. Press / to search watched repositories.
+- Restore the dashboard mode and chart range within the same tab, even on repository deep links.
+- Respect long polling intervals from the first successful response. Discard in-flight responses on disconnect and mark incomplete responses as stale.
+
+### 0.38-rc3
+
+- Separate service health from repository routing. Expand the diagram to check individual IRC joins and queues.
+- Add section tracking, a mobile repository drawer and four compact traffic trends. Keep the existing alerts, charts, filters and Ops view.
+- Cover the new HTML and JavaScript controls in HTTP surface tests.
+
+### 0.38-rc2
+
+- Link actionable IRC, queue, API and CI alerts to their diagnostic panels. Add repository search and sorting.
+- Inspect one UTC day across both traffic charts with a shared slider. Correct overlapping hit regions on long ranges and keep tooltips inside the viewport.
+- Reduce header height on narrow screens. Keep service messages available in a disclosure panel.
+
+### 0.38-rc1
+
+- Surface service issues, repository review, IRC joins and overdue delivery counts above traffic. Add a session-only Ops view, clearer text and a keyboard-accessible daily table.
+- Mark stale snapshots and distinguish missing traffic from measured zero. Keep the 14-day summary stable across chart ranges.
+
+
+- Add a responsive repository overview, review filter, delivery diagnostics and activity search. Discard outdated dashboard frames after switching projects.
+
+- Check CI attempts before applying webhook or polling transitions. Preserve newer reruns and record delayed results in history without reopening incidents.
+- Match repository spelling across sources, preserve case-sensitive push refs, and distinguish comment edits and deletions.
+- Add persistent deduplication counters to status and Prometheus.
+
+- Defer Events and Actions ETags until batch processing completes. Retry interrupted pagination from the previous validator.
+- Respect shared REST pauses during authentication probes, distinguish traffic quota errors from permission failures, and use the later applicable retry deadline.
+- Cache commit titles by repository and full SHA, expose REST counters and add an optional enrichment reserve.
+
+- Preserve buffered IRC data across registration, validate heartbeat tokens and match numeric replies only in command position.
+- Rejoin the affected channel after ERR_NOTONCHANNEL (442) and retain pending events. Count single-channel sends once.
+- Expose connection and heartbeat diagnostics per network. Optionally require a stable connection before resetting exponential backoff.
+
+- Protect events awaiting live IRC confirmations during queue overflow.
+- Count pending events once per network and distinguish channels with colliding metric aliases.
+- Report remaining deliveries, partial events and queue age by target and repository via status, dashboard and metrics. Add optional queue age health warning.
+- Reuse normalized routes in the delivery loop and compute queue diagnostics in one pass.
+
 ## 0.37 — 2026-10-03 🦉
 
 ### Added

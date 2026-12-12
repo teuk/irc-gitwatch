@@ -160,6 +160,31 @@ my $ok=eval{
  record_check('surface.dashboard-deep-link-asset',$repo_asset->{status}==200&&$repo_asset->{body}=~/history\.pushState/&&$repo_asset->{body}=~/popstate/);
  my$repo_dashboard=exchange($port,'GET','/repo/octocat/Second-World?api=dashboard',{},'',undef);my$repo_dashboard_json=eval{decode_json($repo_dashboard->{body})};
  record_check('surface.dashboard-deep-link-json',$repo_dashboard->{status}==200&&$repo_dashboard_json&&$repo_dashboard_json->{selected_repo}eq$repo2&&$repo_dashboard_json->{primary_repo}eq$repo&&$repo_dashboard_json->{github_traffic}{repo}eq$repo2&&$repo_dashboard_json->{dashboard}{repository_path}eq'/repo/octocat/Second-World');
+ for my$id(qw(fleet-list review-only ops-list activity-filter refresh-now sync-note)){
+  record_check("surface.dashboard-control-$id",index($repo_html->{body},qq{id="$id"})>=0&&index($repo_asset->{body},qq{'$id'})>=0);
+ }
+ record_check('surface.dashboard-fleet-data',scalar(@{$repo_dashboard_json->{repositories}})==3&&ref($repo_dashboard_json->{queue_detail}{by_repo}{lc $repo2})eq'HASH');
+ record_check('surface.dashboard-ops-data',ref($repo_dashboard_json->{irc}{connections})eq'HASH'&&exists $repo_dashboard_json->{deduplication}{ci_stale}&&exists $repo_dashboard_json->{github_rate}{reserve_skips});
+ for my$id(qw(view-full view-ops open-review issue-list repos-signal queue-signal daily-data traffic-age)){
+  record_check("surface.overview-$id",index($repo_html->{body},qq{id="$id"})>=0&&index($repo_asset->{body},qq{'$id'})>=0);
+ }
+ record_check('surface.overview-health',ref($repo_dashboard_json->{health}{issues})eq'ARRAY'&&exists $repo_dashboard_json->{queue_detail}{obligations});
+ record_check('surface.overview-traffic',ref($repo_dashboard_json->{github_traffic}{daily})eq'ARRAY'&&exists $repo_dashboard_json->{last_traffic_ok});
+ for my$id(qw(alert-panel alert-items health-notes repo-filter repo-order reset-repos day-inspector day-slider day-latest inspected-date)){
+  record_check("surface.rc2-$id",index($repo_html->{body},qq{id="$id"})>=0&&index($repo_asset->{body},qq{'$id'})>=0);
+ }
+ record_check('surface.rc2-incident-inputs',ref($repo_dashboard_json->{broadcast}{targets})eq'ARRAY'&&exists $repo_dashboard_json->{repositories}[0]{ci_health_failures});
+ for my$id(qw(route-map map-count map-repo route-link channel-list rail-toggle map-toggle live-wrap)){
+  record_check("surface.rc3-$id",index($repo_html->{body},qq{id="$id"})>=0&&index($repo_asset->{body},qq{'$id'})>=0);
+ }
+ for my$key(qw(clones clone_uniques views view_uniques)){
+  record_check("surface.rc3-spark-$key",index($repo_html->{body},qq{id="trend-$key"})>=0);
+ }
+ for my$kind(qw(IRC CI QUEUE API)){
+  record_check("surface.rc4-filter-$kind",index($repo_html->{body},qq{data-kind="$kind"})>=0);
+ }
+ record_check('surface.rc4-alerts',index($repo_html->{body},'id="alert-types"')>=0&&index($repo_asset->{body},q{'alert-types'})>=0);
+ record_check('surface.rc4-search',index($repo_html->{body},'aria-keyshortcuts="/"')>=0);
  my$query_dashboard=exchange($port,'GET','/?api=dashboard&repo=Second-World',{},'',undef);my$query_dashboard_json=eval{decode_json($query_dashboard->{body})};
  record_check('surface.dashboard-query-selector-compatibility',$query_dashboard->{status}==200&&$query_dashboard_json&&$query_dashboard_json->{selected_repo}eq$repo2);
  response_check('surface.dashboard-unknown-repository',exchange($port,'GET','/repo/octocat/Not-Watched',{},'',undef),404,'unknown repository');

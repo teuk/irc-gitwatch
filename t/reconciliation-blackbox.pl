@@ -6,7 +6,7 @@ use Digest::SHA qw(hmac_sha256_hex);
 use File::Temp qw(tempdir);
 use IO::Select;
 use IO::Socket::INET;
-use JSON::PP qw(decode_json);
+use JSON::PP qw(decode_json encode_json);
 use POSIX qw(_exit);
 
 my $repo='octocat/Hello-World';
@@ -100,7 +100,7 @@ sub exchange {
 }
 
 sub webhook {
- my($port,$event,$delivery,$fixture)=@_;my$body=slurp("$webhook_dir/$fixture.json");
+ my($port,$event,$delivery,$fixture)=@_;my$body=ref($fixture)?encode_json($fixture):slurp("$webhook_dir/$fixture.json");
  my%headers=(
   'Content-Type'=>'application/json',
   'X-GitHub-Event'=>$event,
@@ -138,6 +138,10 @@ sub targets_are_epiknet {
 }
 
 my$ok=eval{
+ my $q=run_reconciliation("$temp_dir/quota.json",'offline','quota');
+ die "quota fixture failed" unless !$q->{rc} && $q->{doc};
+ record_check('quota.count',scalar(keys %{$q->{doc}})==37);
+ record_check("quota.$_",$q->{doc}{$_}) for sort keys %{$q->{doc}};
  # Webhook first: polling must only enqueue the release that webhook has not
  # already fingerprinted. A second poll and a restart must remain idempotent.
  my$state_a="$temp_dir/webhook-first.json";
@@ -211,6 +215,138 @@ my$ok=eval{
  my$state_c_doc=state_document($state_c);my$pstate=$state_c_doc->{repo_state}{lc$repo};my$sstate=$state_c_doc->{repo_state}{lc$repo2};
  record_check('multi.state-cursors-isolated',$pstate&&$sstate&&scalar(keys%{$pstate->{event_seen}})==3&&scalar(keys%{$sstate->{event_seen}})==3&&scalar(keys%{$state_c_doc->{event_seen}})==3);
  record_check('multi.announcements-labelled',@{$state_c_doc->{pending}||[]}==2&&$state_c_doc->{pending}[0]{text}=~/\Q[$repo]\E/&&$state_c_doc->{pending}[1]{text}=~/\Q[$repo2]\E/);
+ # Real signed webhooks and Actions snapshots, each in a fresh process.
+ my $ci_state="$temp_dir/ci.json";
+ my $make_run=sub {
+  my($id,$attempt,$result)=@_;
+  my $run=decode_json(slurp("$webhook_dir/workflow_run.json"))->{workflow_run};
+  delete @{$run}{qw(updated_at run_started_at)};
+  $run->{id}=$id;$run->{run_attempt}=$attempt;
+  $run->{status}=$result?'completed':'in_progress';$run->{conclusion}=$result;
+  $run;
+ };
+ my $hook_one=sub {
+  my($state,$kind,$payload)=@_;
+  my $p=start_server($state,1);
+  my $result=webhook($p,$kind,"delivery-r4-$server_sequence",$payload);
+  die "server failed" if wait_server()!=0;
+  $result;
+ };
+ my $send_ci=sub {
+  my($run,$scope)=@_;
+  $hook_one->($ci_state,'workflow_run',{action=>$run->{status},repository=>{full_name=>$scope||$repo},workflow_run=>$run});
+ };
+ my $poll_ci=sub {
+  my($runs,$scope,$mode)=@_;
+  my $file="$temp_dir/ci-batch.json";
+  open my $f,'>:raw',$file or die $!;print {$f} encode_json($runs);close $f;
+  my $r=run_reconciliation($ci_state,$file,$mode||'actions',$scope);
+  die "Actions runner failed" unless !$r->{rc} && $r->{doc};
+  state_document($ci_state);
+ };
+ my $failed=$make_run->(5002,1,'failure');
+ my $green=$make_run->(5002,2,'success');
+ my $running=$make_run->(5002,2,undef);
+ record_check('ci.first',response_is($send_ci->($failed),202,'queued'));
+ my $doc=state_document($ci_state);
+ record_check('ci.hook-history',@{$doc->{ci_run_history}}==1);
+ record_check('ci.failure-open',keys(%{$doc->{ci_bad_state}})==1);
+ record_check('ci.rerun-start',response_is($send_ci->($running),202,'accepted'));
+ record_check('ci.repeat',response_is($send_ci->($failed),200,'already seen'));
+ $doc=state_document($ci_state);
+ record_check('ci.replay-keeps-rerun',($doc->{ci_running}{5002}{attempt}||0)==2);
+ $doc=$poll_ci->([$failed]);
+ record_check('ci.poll-keeps-rerun',($doc->{ci_running}{5002}{attempt}||0)==2);
+ record_check('ci.one-failure',@{$doc->{pending}}==1);
+ record_check('ci.recovery',response_is($send_ci->($green),202,'queued'));
+ record_check('ci.late-failure',response_is($send_ci->($failed),200,'already seen'));
+ $doc=state_document($ci_state);
+ record_check('ci.no-reopened-failure',!keys %{$doc->{ci_bad_state}});
+ record_check('ci.late-running',response_is($send_ci->($make_run->(5002,1,undef)),200,'already seen'));
+ $doc=$poll_ci->([$running]);
+ record_check('ci.no-resurrection',!keys %{$doc->{ci_running}});
+ $doc=$poll_ci->([$green,$failed]);
+ record_check('ci.recovery-once',$doc->{stats}{actions_recoveries}==1 && @{$doc->{pending}}==2);
+ record_check('ci.both-attempts',@{$doc->{ci_run_history}}==2 && keys(%{$doc->{actions_seen}})==2);
+ my $other=$make_run->(5003,1,'failure');
+ $doc=$poll_ci->([$other]);
+ record_check('ci.distinct-id',@{$doc->{pending}}==3 && keys(%{$doc->{ci_bad_state}})==1);
+ record_check('ci.poll-before-hook',response_is($send_ci->($other,uc $repo),200,'already seen'));
+ record_check('ci.other-repo',response_is($send_ci->($other,$repo2),202,'queued'));
+ $doc=state_document($ci_state);
+ record_check('ci.isolation',@{$doc->{pending}}==4 && keys(%{$doc->{repo_state}{lc $repo2}{ci_bad_state}})==1);
+ record_check('ci.duplicate-success',response_is($send_ci->($green),200,'already seen'));
+ record_check('ci.still-failed',keys(%{state_document($ci_state)->{ci_bad_state}})==1);
+ my $fourth=$make_run->(5004,1,'success');
+ $doc=$poll_ci->([$fourth]);
+ record_check('ci.second-recovery',@{$doc->{pending}}==5 && $doc->{stats}{actions_recoveries}==2);
+ record_check('ci.late-unseen-attempt',response_is($send_ci->($make_run->(5004,3,'failure')),202,'queued'));
+ record_check('ci.older-attempt',response_is($send_ci->($make_run->(5004,2,'success')),200,'already seen'));
+ $doc=state_document($ci_state);
+ record_check('ci.older-cannot-clear',keys(%{$doc->{ci_bad_state}})==1 && @{$doc->{pending}}==6);
+ my $edits="$temp_dir/comments.json";
+ my $comment=sub {
+  my($action,$stamp)=@_;
+  $hook_one->($edits,'issue_comment',{repository=>{full_name=>$repo},action=>$action,issue=>{number=>12,title=>'example'},comment=>{id=>321,updated_at=>$stamp}});
+ };
+ record_check('comment.created',response_is($comment->('created','t1'),202,'queued'));
+ record_check('comment.edit',response_is($comment->('edited','t2'),202,'queued'));
+ record_check('comment.repeat',response_is($comment->('edited','t2'),200,'already seen'));
+ record_check('comment.next-edit',response_is($comment->('edited','t3'),202,'queued'));
+ record_check('comment.deleted',response_is($comment->('deleted','t3'),202,'queued'));
+ my $push_state="$temp_dir/real-push.json";
+ my $push=decode_json(slurp("$webhook_dir/push.json"));
+ record_check('push.first',response_is($hook_one->($push_state,'push',$push),202,'queued'));
+ $push->{repository}{full_name}=uc $repo;
+ record_check('push.repo-case',response_is($hook_one->($push_state,'push',$push),200,'already seen'));
+ $push->{after}='b'x40;
+ record_check('push.next-sha',response_is($hook_one->($push_state,'push',$push),202,'queued'));
+ $push->{ref}='refs/heads/Main';
+ record_check('push.branch-case',response_is($hook_one->($push_state,'push',$push),202,'queued'));
+ record_check('push.count',@{state_document($push_state)->{pending}}==3);
+ # A delayed result for another run belongs in history, not in current health.
+ $ci_state="$temp_dir/delayed.json";
+ my $dated=sub {
+  my($id,$result,$offset)=@_;
+  my $run=$make_run->($id,1,$result);
+  $run->{updated_at}=POSIX::strftime('%Y-%m-%dT%H:%M:%SZ',gmtime(time-$offset));
+  $run;
+ };
+ my $recent=$dated->(6002,'success',60);
+ my $late=$dated->(6001,'failure',600);
+ record_check('delayed.success',response_is($send_ci->($recent),202,'accepted'));
+ record_check('delayed.history-only',response_is($send_ci->($late),202,'historical'));
+ $doc=state_document($ci_state);
+ record_check('delayed.clean',!keys(%{$doc->{ci_bad_state}}) && !@{$doc->{pending}} && @{$doc->{ci_run_history}}==2);
+ $doc=$poll_ci->([$dated->(6000,'failure',900)],$repo,'actions-baseline');
+ record_check('delayed.baseline',!keys(%{$doc->{ci_bad_state}}) && $doc->{last_action_conclusion} eq 'success');
+ $doc=$poll_ci->([$dated->(5999,'failure',1200)]);
+ record_check('delayed.incremental',!keys(%{$doc->{ci_bad_state}}) && !@{$doc->{pending}} && @{$doc->{ci_run_history}}==4);
+ my $branch=$dated->(6003,'failure',900);$branch->{head_branch}='feature';
+ record_check('delayed.other-branch',response_is($send_ci->($branch),202,'queued'));
+ my $workflow=$dated->(6004,'failure',900);$workflow->{workflow_id}=900;
+ record_check('delayed.other-workflow',response_is($send_ci->($workflow),202,'queued'));
+ $doc=$poll_ci->([$make_run->(6005,1,'failure'),$make_run->(6005,1,undef)]);
+ record_check('delayed.same-batch',!keys(%{$doc->{ci_running}}));
+ record_check('delayed.scope-count',keys(%{$doc->{ci_bad_state}})==3);
+ record_check('delayed.counters',$doc->{stats}{dedupe_actions}>=1 && $doc->{stats}{dedupe_ci_stale}>=1);
+ $doc=$poll_ci->([$make_run->(6006,3,'failure'),$make_run->(6006,2,undef)]);
+ record_check('delayed.older-running',!keys(%{$doc->{ci_running}}));
+ record_check('ci.poll-observation-counts',$doc->{stats}{actions_new}==$doc->{stats}{actions_failures}+$doc->{stats}{actions_success});
+ $port=start_server($ci_state,2);
+ my $status4=decode_json(exchange($port,'GET','/status.json',{},'')->{body});
+ my $metrics4=exchange($port,'GET','/metrics',{},'')->{body};
+ record_check('dedupe.status',$status4->{deduplication}{actions} && $status4->{deduplication}{ci_stale});
+ record_check('dedupe.metrics',$metrics4=~/^githubwatch_github_dedupe_actions_total [1-9]/m && $metrics4=~/^githubwatch_github_dedupe_ci_stale_total [1-9]/m);
+ record_check('dedupe.diagnostics-exit',wait_server()==0);
+ $push->{ref}="refs/heads/test-\x{2603}";
+ record_check('push.unicode',response_is($hook_one->($push_state,'push',$push),202,'queued'));
+ record_check('push.unicode-repeat',response_is($hook_one->($push_state,'push',$push),200,'already seen'));
+ my $same_time={repository=>{full_name=>$repo},action=>'edited',issue=>{number=>12},comment=>{id=>321,updated_at=>'t4',body=>'one'}};
+ record_check('comment.version-1',response_is($hook_one->($edits,'issue_comment',$same_time),202,'queued'));
+ $same_time->{comment}{body}='two';
+ record_check('comment.version-2',response_is($hook_one->($edits,'issue_comment',$same_time),202,'queued'));
+ record_check('comment.version-replay',response_is($hook_one->($edits,'issue_comment',$same_time),200,'already seen'));
  1;
 };
 

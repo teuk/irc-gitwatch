@@ -10,6 +10,12 @@ IRC GitWatch is a single-process Perl daemon that turns GitHub activity into rel
 
 The project began as the production bot behind `teuk/mediabot_v3`. Release 0.32 lets one daemon watch several repositories while keeping every repository's Events, Actions/CI and Traffic state independent and preserving the battle-tested shared IRC delivery queue. Release 0.33 adds a dashboard repository selector and shareable deep links for those independent statistics. Release 0.34 makes the latest complete traffic day explicit. Release 0.35 gives every push its useful first line on IRC, even when GitHub's polling feed supplies only a SHA. Release 0.36 makes the CI signal branch-aware: default-branch failures affect repository health, while failures on short-lived branches remain visible without falsely marking the project degraded. Release 0.37 adds repository selection per IRC network/channel, with restart-aware delivery filtering.
 
+## Dashboard in the 0.38 candidate
+
+Start with **Overview** for service health. Select a repository and expand **Channels** to inspect its IRC routes. **Needs attention** separates CI failures, delayed deliveries and API problems even when they affect the same repository. Choose a category to narrow the list, then select an alert to reach its diagnostic panel. Press `/` to search repositories.
+
+Use **Ops** for monitoring or **Full** to include traffic trends. The browser remembers the mode and chart range for the tab when session storage is available. See [dashboard controls](docs/HTTP_API.md#dashboard-controls-038-rc4).
+
 ## Why it is different
 
 - Signed `X-Hub-Signature-256` webhook verification with repository scope checks and replay suppression.

@@ -26,7 +26,7 @@ IRC GitWatch commands are read-only, rate-limited and available in joined channe
 | `!github running` | Running workflows. |
 | `!github expected` | Pushes still awaiting an expected workflow. |
 | `!github broadcast` | Fan-out audit by target. |
-| `!github queue` | Persistent queue depth and target backlog. |
+| `!github queue` | Pending events, remaining deliveries, partial events and backlog by target. |
 | `!github networks` | IRC connections, joins and heartbeat state. |
 | `!github schedule` | Polling cadence and next maintenance work. |
 
