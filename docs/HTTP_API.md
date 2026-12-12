@@ -166,7 +166,7 @@ visitors and cloners are distinct within each reporting window and should
 not be summed across days. A dash in the totals means no successful sample
 or daily series is available.
 
-### 0.38-rc2 interaction details
+### Traffic and repository interactions
 
 Needs attention lists affected IRC targets and repositories. Each row opens
 the corresponding panel. A CI link changes to the requested repository first
@@ -183,13 +183,13 @@ The selected UTC date survives polling while present in the selected range.
 Latest follows new samples. Changing project or losing the selected date
 returns to the latest sample. These controls reuse the existing JSON payload.
 
-### Dashboard navigation and routes (0.38-rc3)
+### Dashboard navigation and routes
 
 Use the left navigation or the compact navigation on smaller screens to jump between sections. The menu beside the mobile repository selector opens the repository list. Escape closes it. Service health, IRC totals and delivery backlog cover the service. IRC routing lists only targets whose resolved repository list includes the selected repository. Click the diagram or Channels for per-channel status and pending counts. Lines illustrate configuration and join state, never delivery acknowledgements or live packets.
 
 The four small charts use up to 14 daily samples from the existing traffic response. They stay blank when there are fewer than two samples or a value is missing. The detailed charts keep their independent range controls. No extra GitHub requests, external assets or new configuration keys are required.
 
-### Dashboard controls (0.38-rc4)
+### Dashboard controls
 
 Alert counts are diagnostic entries. One repository can have separate CI, QUEUE and API entries. IRC entries refer to destinations across the service. When the selected category clears, the filter returns to All. Changing repositories also resets the filter. The review count still counts repositories once.
 
