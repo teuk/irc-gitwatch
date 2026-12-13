@@ -20,7 +20,7 @@ binmode STDOUT, ':encoding(UTF-8)' or die "STDOUT UTF-8: $!";
 binmode STDERR, ':encoding(UTF-8)' or die "STDERR UTF-8: $!";
 $SIG{PIPE}='IGNORE'; # A proxy/client disconnect must never kill the daemon.
 
-use constant VERSION          => '0.38.1-rc1';
+use constant VERSION          => '0.38.1-rc2';
 use constant APP_NAME         => 'IRC GitWatch';
 use constant API_VERSION      => '2026-03-10';
 use constant MAX_IRC_BYTES    => 370;
@@ -827,11 +827,12 @@ sub load_state {
  for my$pair([deliveries=>qw(deliveries seen_delivery)],[fingerprints=>qw(fingerprints fingerprint)]){
   my($dst,@src)=@$pair; for my$k(@src){if(ref($d->{$k})eq'HASH'){$STATE{$dst}={%{$d->{$k}}};last}}
  }
- $STATE{ci_cancelled_off}={};
- if(ref($d->{ci_cancelled_off})eq'HASH'){
+ for my$field(qw(ci_cancelled_off ci_off)){
+  $STATE{$field}={};
+  next unless ref($d->{$field})eq'HASH';
   for my$t(enabled_targets()){
    my$k=repo_route_key($t->{net},$t->{channel});
-   $STATE{ci_cancelled_off}{$k}=1 if ($d->{ci_cancelled_off}{$k}//'') eq '1';
+   $STATE{$field}{$k}=1 if ($d->{$field}{$k}//'') eq '1';
   }
  }
  $STATE{broadcast_seq}=int($d->{broadcast_seq}||0);
@@ -1421,7 +1422,7 @@ sub track_ci_flap {
  $v->{alerted_at}=$now;$STATS{actions_flaky_alerts}++;
  my$notice={kind=>'ci_flaky',repo=>$CFG{repo},title=>$v->{name},ref=>$v->{branch},url=>$v->{url}||"https://github.com/$CFG{repo}/actions",scope=>$key,alert_at=>$now,transitions=>scalar(@t),window=>$CFG{actions_flaky_window}};
  my$f=fingerprint($notice);
- if(!$STATE{fingerprints}{$f}){$STATE{fingerprints}{$f}=time;enqueue(format_event($notice),'actions',1,$notice->{repo}||$CFG{repo})}
+ if(!$STATE{fingerprints}{$f}){$STATE{fingerprints}{$f}=time;enqueue_event($notice,'actions',1,$notice->{repo}||$CFG{repo})}
  1;
 }
 sub current_ci_flaky {
@@ -1599,7 +1600,7 @@ sub update_running_ci_event {
   my$notice={kind=>'ci_slow',repo=>$CFG{repo},id=>$id,attempt=>int($e->{attempt}||1),title=>$e->{title},
    ref=>$e->{ref},sha=>$e->{sha},started_at=>$started,url=>$e->{url},actor=>$e->{actor}||'github-actions'};
   my$f=fingerprint($notice);
-  if(!$STATE{fingerprints}{$f}){$STATE{fingerprints}{$f}=time;enqueue(format_event($notice),'actions',1,$notice->{repo}||$CFG{repo})}
+  if(!$STATE{fingerprints}{$f}){$STATE{fingerprints}{$f}=time;enqueue_event($notice,'actions',1,$notice->{repo}||$CFG{repo})}
  }
  $changed||$slow||$cleared?1:0;
 }
@@ -1645,7 +1646,7 @@ sub check_missing_ci {
   my$sha=lc(clean($x->{sha}||''));next unless$STATE{ci_expected}{$sha};
   $STATE{ci_expected}{$sha}{alerted}=$now;$STATS{actions_missing_alerts}++;
   my$notice={kind=>'ci_missing',repo=>$CFG{repo},sha=>$sha,ref=>$x->{branch},actor=>$x->{actor}||'push',started_at=>$x->{at},url=>$x->{url}||"https://github.com/$CFG{repo}/commit/$sha"};
-  my$f=fingerprint($notice);if(!$STATE{fingerprints}{$f}){$STATE{fingerprints}{$f}=time;enqueue(format_event($notice),'actions',1,$notice->{repo}||$CFG{repo})}
+  my$f=fingerprint($notice);if(!$STATE{fingerprints}{$f}){$STATE{fingerprints}{$f}=time;enqueue_event($notice,'actions',1,$notice->{repo}||$CFG{repo})}
   $changed=1;
  }
  save_state() if$changed;$changed;
@@ -2480,19 +2481,23 @@ sub drop_queue_for_space {
 }
 sub enqueue_event {
  my($event,$src,$defer,$repo)=@_;
- my$cancelled=($event->{kind}//'')=~/\A(?:ci|workflow_job|check_run|check_suite|commit_status)\z/
-  &&lc($event->{conclusion}//$event->{action}//'')eq'cancelled';
- enqueue(format_event($event),$src,$defer,$repo,$cancelled);
+ my$ci=($event->{kind}//'')=~/\A(?:ci|ci_slow|ci_flaky|ci_missing|workflow_job|check_run|check_suite|commit_status)\z/;
+ my$cancelled=$ci && lc($event->{conclusion}//$event->{action}//'')eq'cancelled';
+ enqueue(format_event($event),$src,$defer,$repo,$ci,$cancelled);
 }
 sub enqueue {
- my($text,$src,$defer,$repo,$cancelled)=@_;my$now=time;$STATE{last_event_text}=$text;$STATE{last_event_source}=clean($src||'unknown');$STATE{last_event_at}=$now;
+ my($text,$src,$defer,$repo,$ci,$cancelled)=@_;my$now=time;$STATE{last_event_text}=$text;$STATE{last_event_source}=clean($src||'unknown');$STATE{last_event_at}=$now;
  $repo=$CFG{repo}if!defined($repo)&&($src||'')=~/\A(?:hook|poll|actions)\z/;
  record_history($text,$src,$now);
  my$item={id=>broadcast_event_id($src,$text,$now),text=>$text,source=>$src||'unknown',repo=>repo_key($repo||''),created=>int($now),targets=>[current_target_ids()],delivered=>{},counted=>0};
  # Filter once at admission. Already queued deliveries keep their original targets.
- if($cancelled){
-  my$off=$STATE{ci_cancelled_off}||{};
-  $item->{targets}=[map{$_->{id}}grep{!$off->{repo_route_key($_->{net},$_->{channel})}}enabled_targets()];
+ if($ci){
+  my$off=$STATE{ci_off}||{};
+  my$muted=$STATE{ci_cancelled_off}||{};
+  $item->{targets}=[map{$_->{id}}grep{
+   my$key=repo_route_key($_->{net},$_->{channel});
+   !$off->{$key} && !($cancelled && $muted->{$key})
+  }enabled_targets()];
   $item->{routing_version}=1;
  }
  ensure_item_targets($item);
@@ -2792,30 +2797,31 @@ sub command {
   irc_msg($net,$r,icon('auth').' '.paint(11,bold('GitHub Auth')).$s.$st.$s.'user '.$user.$s.'access '.$access.$s.$aa.$s.'quota '.paint(10,"$RUN{rate_remaining}/$RUN{rate_limit}"));
   return
  }
- if($cmd eq'ci'&&$arg=~/^cancell?ed\b/i){
+ if($cmd eq'ci'&&length $arg){
   return unless channel_joined($net,$to);
-  unless($arg=~/\Acancelled(?:\s+(on|off))?\z/i){
-   irc_msg($net,$to,'Usage: !github ci cancelled [on|off]');return;
+  unless($arg=~/\A(?:(cancelled)(?:\s+(on|off))?|(on|off))\z/i){
+   irc_msg($net,$to,'Usage: !github ci [on|off] or !github ci cancelled [on|off]');return;
   }
-  my$mode=lc($1//'');
+  my($sub,$mode)=($1,lc($2//$3//''));
+  my$label=$sub?'CI cancelled':'CI';
   my$k=repo_route_key($net,$to);
-  my$off=$STATE{ci_cancelled_off}||={};
+  my$off=$STATE{$sub?'ci_cancelled_off':'ci_off'}||={};
   if(length $mode){
    my$id=lc($net->{id}.':'.$from.'!'.($userhost//''));
    unless(defined($userhost)&&$userhost=~/\A[^\s@]+\@[^\s@]+\z/&&
           grep{lc(clean_config_text($_))eq$id}split /,/,$CFG{ci_editors}){
-    irc_msg($net,$to,'CI cancelled: permission denied (IRC_CI_EDITORS)');return;
+    irc_msg($net,$to,$label.': permission denied (IRC_CI_EDITORS)');return;
    }
    my$was=$off->{$k}?1:0;
    if(($mode eq'off')!=$was){
     if($was){delete$off->{$k}}else{$off->{$k}=1}
     unless(save_state()){
      if($was){$off->{$k}=1}else{delete$off->{$k}}
-     irc_msg($net,$to,'CI cancelled: save failed, setting unchanged');return;
+     irc_msg($net,$to,$label.': save failed, setting unchanged');return;
     }
    }
   }
-  irc_msg($net,$to,'CI cancelled announcements: '.($off->{$k}?'OFF':'ON').' ('.$to.')');return;
+  irc_msg($net,$to,$label.' announcements: '.($off->{$k}?'OFF':'ON').' ('.$to.')'.($sub&&$STATE{ci_off}{$k}?' · CI OFF':''));return;
  }
  if($cmd eq'ci'){
   my$cs=actions_state();my$st=paint(state_color_num($cs),bold(uc($cs)));
@@ -2823,7 +2829,9 @@ sub command {
   my$last=$STATE{last_actions_ok}?paint(3,age($STATE{last_actions_ok})):paint(14,'never');
   my$run=$STATE{last_action_name}?paint(10,irc_short($STATE{last_action_name},70)).' '.state_color($STATE{last_action_conclusion}):paint(14,'no completed run cached');
   my$red=current_ci_failure_count();my$health=current_ci_health_failure_count();my$branch=current_ci_branch_failure_count();my$running=current_ci_running_count();my$expected=current_ci_expected_count();my$flaky=current_ci_flaky_count();
-  irc_msg($net,$r,icon('ci').' '.paint(11,bold('GitHub Actions')).$s.$st.$s.$mode.$s.
+  my$k=repo_route_key($net,$to);
+  my$notice=channel_joined($net,$to)?'announcements: '.($STATE{ci_off}{$k}?'OFF':'ON').$s:'';
+  irc_msg($net,$r,icon('ci').' '.paint(11,bold('GitHub Actions')).$s.$notice.$st.$s.$mode.$s.
    'health '.paint($health?4:3,$health).$s.'branch '.paint($branch?8:3,$branch).$s.'tracked '.paint($red?8:3,$red).$s.'running '.paint($running?8:3,$running).$s.($CFG{actions_expect}?'expected '.paint($expected?8:3,$expected).$s:'').($CFG{actions_flaky_window}?'flaky '.paint($flaky?8:3,$flaky).$s:'').
    'idle '.paint(6,$CFG{actions_idle}.'s').' / fast '.paint(6,$CFG{actions_fast}.'s').$s.
    'last API '.$last.$s.'latest '.$run.$s.'slow alert '.($CFG{actions_slow}?paint(8,duration_text($CFG{actions_slow})):paint(14,'off')).$s.
@@ -3214,7 +3222,7 @@ sub command {
  }
  if($cmd eq'help'){
   irc_msg($net,$r,icon('github').' '.paint(11,bold(APP_NAME.' · overview')).$s.join(' ',map{paint(10,$_)}qw(pulse now today summary status health problems dashboard recent last)));
-  irc_msg($net,$r,icon('ci').' '.paint(11,bold('CI / delivery · ci cancelled [on|off]')).$s.join(' ',map{paint(10,$_)}qw(ci reliability slo incidents failures flaky running expected broadcast queue networks schedule)));
+  irc_msg($net,$r,icon('ci').' '.paint(11,bold('CI / delivery · ci [on|off] · ci cancelled [on|off]')).$s.join(' ',map{paint(10,$_)}qw(ci reliability slo incidents failures flaky running expected broadcast queue networks schedule)));
   irc_msg($net,$r,icon('stats').' '.paint(11,bold('Traffic')).$s.join(' ',map{paint(10,$_)}qw(snapshot lateststats clones traffic audience uniques trend week compare peaks history top referrers paths)));
   irc_msg($net,$r,icon('repo').' '.paint(11,bold($CFG{account}.' portfolio')).$s.join(' ',map{paint(10,$_)}qw(portfolio repos stars stale changes)).' '.paint(10,'project <name>'));
   irc_msg($net,$r,icon('shield').' '.paint(11,bold('Diagnostics')).$s.join(' ',map{paint(10,$_)}qw(freshness stats webhook auth rate state alerts endpoints icons events repo watch routes)));
@@ -6289,7 +6297,7 @@ sub delivery_test_summary {
 sub routing_test_step_cli {
  my($phase,$wire_dir)=@_;
  if(env_text('IRC_GITWATCH_TEST_MODE','')ne'1'){print STDERR "routing runner requires explicit test mode\n";return 64}
- if(!defined($phase)||$phase!~/\A(?:seed|global|inspect|partial|deliver|commands|pressure|cancel-(?:off|on|status|invalid|denied|events))\z/||!defined($wire_dir)||$wire_dir!~m{^/}||!-d$wire_dir){print STDERR "invalid routing fixture arguments\n";return 64}
+ if(!defined($phase)||$phase!~/\A(?:seed|global|inspect|partial|deliver|commands|pressure|cancel-(?:off|on|status|invalid|denied|events|all-(?:off|on|status|invalid|denied|events)))\z/||!defined($wire_dir)||$wire_dir!~m{^/}||!-d$wire_dir){print STDERR "invalid routing fixture arguments\n";return 64}
  return 1 if config_check();load_state();$CFG{send_interval}=0;$CFG{cmd_cooldown}=0;
  if($phase eq'seed'){
   return 65 if@{$STATE{pending}}||@{$STATE{broadcast_history}};
@@ -6298,6 +6306,13 @@ sub routing_test_step_cli {
    my$e={kind=>'push',repo=>$spec->{name},actor=>'fixture',ref=>'main',sha=>'abc123',count=>1,title=>'ROUTING-MARKER',url=>"https://github.com/$spec->{name}/commit/abc123"};
    enqueue_event($e,$src[$i++%3],1,$e->{repo});1;
   })}
+ }elsif($phase eq'cancel-all-events'){
+  for my$kind(qw(ci ci ci workflow_job check_run check_suite commit_status ci_slow ci_missing ci_flaky push)){
+   my$i=++$RUN{fixture_seq};
+   my$e={kind=>$kind,repo=>$CFG{repo},action=>'completed',conclusion=>$i==1?'cancelled':$i==2?'success':'failure',title=>"fixture-$i",ref=>'main',id=>$i,url=>'https://example.org/'};
+   enqueue_event($e,$i==2?'poll':$i==3?'actions':'hook',1,$CFG{repo});
+  }
+  enqueue('feed','rss',1);enqueue('health','ops',1);
  }elsif($phase eq'cancel-events'){
   for my$kind(qw(ci ci ci workflow_job check_run check_suite ci ci push)){
    my$i=++$RUN{fixture_seq};
@@ -6325,6 +6340,7 @@ sub routing_test_step_cli {
    if($net->{id}eq'undernet'&&$phase=~/^cancel-(.+)$/){
     my$m=$1;
     my$a=$m eq'invalid'?'canceled off':$m eq'status'?'cancelled':$m eq'on'?'cancelled on':'cancelled off';
+    if($m=~s/^all-//){$a=$m eq'status'?'':$m eq'invalid'?'off now':$m eq'denied'?'off':$m}
     command($net,'fixture','#primary',"!github ci $a",$m eq'denied'?'u@evil':'u@host');
    }
    if($phase eq'commands'){for my$ch(net_channels($net)){command($net,'fixture',$ch->{name},'!github watch');command($net,'fixture',$ch->{name},'!github routes');command($net,'fixture',$ch->{name},'!github queue')}}

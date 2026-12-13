@@ -50,6 +50,20 @@ my$ok=eval{
  my$items=run('cancel','','cancel-events')->{doc}{pending};
  check('cancel.count',@$items==9);
  for my$i(0..8){check("cancel.filter-$i",ids($items->[$i])eq($i<6?'epiknet,libera,undernet:#secondary':$all))}
+ check('ci.default',$cmd->('all-status')=~/GitHub Actions.*announcements: ON/);
+ check('ci.denied',$cmd->('all-denied')=~/permission denied/);
+ check('ci.invalid',$cmd->('all-invalid')=~/Usage:/);
+ check('ci.unchanged',$cmd->('all-status')=~/announcements: ON/);
+ check('ci.off',$cmd->('all-off')=~/CI announcements: OFF/);
+ check('ci.persisted',$cmd->('all-status')=~/GitHub Actions.*announcements: OFF/);
+ check('ci.subordinate',$cmd->('on')=~/announcements: ON.*CI OFF/);
+ my$batch=run('cancel','','cancel-all-events')->{doc}{pending};
+ check('ci.count',@$batch==13);
+ for my$i(0..12){check("ci.filter-$i",ids($batch->[$i])eq($i<10?'epiknet,libera,undernet:#secondary':$all))}
+ check('ci.cancel-off',$cmd->('off')=~/announcements: OFF.*CI OFF/);
+ check('ci.on',$cmd->('all-on')=~/CI announcements: ON/);
+ my$resumed=run('cancel','','cancel-all-events')->{doc}{pending};
+ check('ci.restore',@$resumed==13&&ids($resumed->[0])eq'epiknet,libera,undernet:#secondary'&&ids($resumed->[1])eq$all&&ids($resumed->[2])eq$all);
  check('cancel.on',$cmd->('on')=~/announcements: ON/);
  check('cancel.restore',ids(run('cancel','','cancel-events')->{doc}{pending}[0])eq$all);
  my$only=encode_json({'epiknet:#shared'=>'none','libera:#shared'=>'none','undernet:#secondary'=>'none'});

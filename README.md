@@ -125,7 +125,7 @@ GitHub returns aggregate unique cloners and visitors, not visitor IP addresses. 
 
 ## IRC commands
 
-Only configured IRC_CI_EDITORS can toggle cancellation notices. Commands begin with `!github`. Start with:
+Only configured IRC_CI_EDITORS can toggle CI notices or just cancellation notices. Commands begin with `!github`. Start with:
 
 ```text
 !github help

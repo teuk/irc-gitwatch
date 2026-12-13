@@ -18,9 +18,10 @@ IRC GitWatch commands are rate-limited and available in joined channels. Use `!g
 
 | Command | Result |
 | --- | --- |
+| `!github ci on` / `off` | Toggle new automatic CI notices in this channel on this network (default ON, saved in state, IRC_CI_EDITORS only). Covers runs, jobs, checks, commit statuses, recoveries, slow, missing and flaky CI alerts. Does not change monitoring, dashboard history, already queued messages, pushes, RSS or service alerts. ON resumes normal routing and keeps the cancellation preference. |
 | `!github ci cancelled` | Show this network/channel setting (default ON). |
 | `!github ci cancelled on` / `off` | Only IRC_CI_EDITORS can change it. Applies to new cancelled CI notices for all repositories routed here. Persists in state. Pending deliveries, CI health, recovery notices and dashboard history are unchanged. |
-| `!github ci` | Latest CI state with health-impacting, branch-only and total failure counts. |
+| `!github ci` | Channel announcement setting and latest CI state with health-impacting, branch-only and total failure counts. |
 | `!github reliability` / `slo` | 30-day all-branch pass rate, health signal, recovery, p95 runtime and green streak. |
 | `!github incidents` | Health-impacting incidents, non-blocking branch incidents and the latest inferred recovery. |
 | `!github failures` | Current failing workflow/ref states, each labeled `health` or `branch`. |

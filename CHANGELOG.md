@@ -4,6 +4,8 @@ All notable changes are documented here. The project follows semantic intent whi
 
 ## Unreleased
 
+- Add `!github ci on` and `!github ci off` per network and channel. Preserve the cancellation setting when resuming.
+
 - Add a persistent per-channel `!github ci cancelled [on|off]` notification filter, enabled by default. Changes require an explicit `IRC_CI_EDITORS` identity.
 
 ## 0.38 — 2026-12-12 🦉
